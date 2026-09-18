@@ -37,6 +37,8 @@ pub enum AccountError {
     HandleStart,
     #[error("the handle `{0}` is taken")]
     HandleTaken(String),
+    #[error("that email address is already on another account")]
+    EmailTaken,
     #[error("that handle is reserved")]
     HandleReserved,
     #[error("a display name is 1-{MAX_DISPLAY_NAME_LEN} characters")]
@@ -134,6 +136,9 @@ pub struct Account {
     pub handle: Handle,
     /// What the player is called in game. Defaults to the handle.
     pub display_name: String,
+    /// Optional, and nothing is sent to it yet -- it exists so that password
+    /// recovery has somewhere to go when it is built.
+    pub email: Option<String>,
 }
 
 /// Trims and bounds a display name. Control characters are stripped rather than
@@ -279,6 +284,7 @@ mod tests {
             id: AccountId(1),
             handle: Handle::new(handle).unwrap(),
             display_name: name.to_string(),
+            email: None,
         }
     }
 

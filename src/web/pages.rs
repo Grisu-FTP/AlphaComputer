@@ -5,7 +5,7 @@
 //! the thing it renders. Everything interpolated goes through [`escape`].
 
 use crate::db::{PlayStats, Totals};
-use crate::identity::account::{Account, DisplayName, Identity};
+use crate::identity::account::{Account, DisplayName, Identity, MAX_DISPLAY_NAME_LEN};
 
 /// Escapes text for HTML element and attribute context.
 ///
@@ -63,7 +63,7 @@ pub fn shell(title: &str, logged_in: bool, body: &str) -> String {
     let nav = if logged_in {
         r#"<a href="/">Home</a><a href="/me">Profile</a><a href="/settings">Settings</a><a href="/logout">Sign out</a>"#
     } else {
-        r#"<a href="/">Home</a><a href="/login">Sign in</a>"#
+        r#"<a href="/">Home</a><a href="/login">Sign in</a><a href="/register">Register</a>"#
     };
     format!(
         r#"<!doctype html>
@@ -99,9 +99,13 @@ pub fn home(totals: &Totals, sessions_open: usize, relays_open: usize) -> String
 <tr><th>Accounts</th><td class="num">{}</td></tr>
 <tr><th>Connections made directly</th><td class="num">{direct_pct}</td></tr>
 </table></div>
-<h2>Getting in</h2>
-<p>On your console, open <strong>Multiplayer &rarr; Internet &rarr; Link this console</strong>.
-It shows an eight-character code. <a href="/login">Type it here</a>.</p>"#,
+<h2>Getting started</h2>
+<p><a href="/register">Register an account</a> with a username and password, then
+link your consoles to it &mdash; your account name is then used everywhere, on
+every console you own.</p>
+<p class="tag">You do not need an account to play. A console works on its own and
+shows up under its friend-list name; an account is what makes several consoles
+one player.</p>"#,
         totals.identities, totals.accounts
     )
 }
@@ -112,80 +116,176 @@ pub fn login(error: Option<&str>) -> String {
         .unwrap_or_default();
     format!(
         r#"<h1>Sign in</h1>
-<p class="sub">There is no password. Your console is the credential.</p>
 {err}
 <div class="panel">
+<h2>With your account</h2>
 <form method="post" action="/login">
-<label for="code">Link code from your console</label>
-<input id="code" name="code" autocomplete="off" autocapitalize="characters"
-       spellcheck="false" placeholder="ABCD2345" required>
+<label for="username">Username</label>
+<input id="username" name="username" autocomplete="username" autocapitalize="none"
+       spellcheck="false" required>
+<label for="password" style="margin-top:12px">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
 <p><button type="submit">Sign in</button></p>
 </form>
+<p class="tag">No account yet? <a href="/register">Register one</a>.</p>
 </div>
-<p class="tag">Ask for a code on the console under
-Multiplayer &rarr; Internet &rarr; Link this console. A code lasts ten minutes
-and works once.</p>"#
+
+<div class="panel">
+<h2>With a console</h2>
+<p class="tag">Get a link code on the console under Multiplayer &rarr; Internet
+&rarr; Link this console. A code lasts ten minutes and works once.</p>
+<form method="post" action="/login/code">
+<label for="code">Link code</label>
+<input id="code" name="code" autocomplete="off" autocapitalize="characters"
+       spellcheck="false" placeholder="ABCD2345" required>
+<p><button class="quiet" type="submit">Sign in with a code</button></p>
+</form>
+</div>"#
     )
 }
 
+/// The register page. `prefill` keeps what the player typed when something else
+/// on the form was wrong -- never the password, which is retyped.
+pub fn register(error: Option<&str>, username: &str, display: &str, email: &str) -> String {
+    let err = error
+        .map(|e| format!(r#"<p class="err">{}</p>"#, escape(e)))
+        .unwrap_or_default();
+    format!(
+        r#"<h1>Register</h1>
+<p class="sub">An account gives you one name across every console you own.
+Link the consoles afterwards.</p>
+{err}
+<div class="panel">
+<form method="post" action="/register">
+<label for="username">Username &mdash; unique, letters, digits and underscores, {min}&ndash;{max} characters</label>
+<input id="username" name="username" value="{u}" autocomplete="username"
+       autocapitalize="none" spellcheck="false" required minlength="{min}" maxlength="{max}">
+
+<label for="display" style="margin-top:12px">Display name &mdash; what other players see</label>
+<input id="display" name="display" value="{d}" autocomplete="nickname" required maxlength="32">
+
+<label for="email" style="margin-top:12px">Email &mdash; optional</label>
+<input id="email" name="email" type="email" value="{e}" autocomplete="email" maxlength="254">
+
+<label for="password" style="margin-top:12px">Password &mdash; at least {pmin} characters</label>
+<input id="password" name="password" type="password" autocomplete="new-password"
+       required minlength="{pmin}">
+
+<label for="confirm" style="margin-top:12px">Password again</label>
+<input id="confirm" name="confirm" type="password" autocomplete="new-password" required>
+
+<p><button type="submit">Register</button></p>
+</form>
+</div>
+<p class="tag">Nothing is sent to your email address yet &mdash; it is stored so that
+password recovery has somewhere to go when it is built. Leave it blank if you
+would rather not.</p>"#,
+        min = crate::identity::account::MIN_HANDLE_LEN,
+        max = crate::identity::account::MAX_HANDLE_LEN,
+        pmin = crate::identity::password::MIN_LEN,
+        u = escape(username),
+        d = escape(display),
+        e = escape(email),
+    )
+}
+
+/// The profile. One page for both kinds of viewer: an account shows every
+/// console linked to it with a combined total, a bare console shows itself.
 pub fn profile(
     name: &DisplayName,
-    identity: &Identity,
     account: Option<&Account>,
-    stats: &PlayStats,
+    consoles: &[(Identity, PlayStats)],
 ) -> String {
     let heading = escape(&name.label());
-    let account_row = match account {
-        Some(a) => format!(
-            r#"<tr><th>Account</th><td>{} <span class="tag">handle</span></td></tr>"#,
-            escape(a.handle.as_str())
-        ),
-        None => r#"<tr><th>Account</th><td class="tag">none — <a href="/settings">create one</a>
-            to use the same name on every console</td></tr>"#
-            .to_string(),
+    let sub = if account.is_some() {
+        "Signed in with an account, so this name is used on every linked console."
+    } else {
+        "No account, so this is the name your console's friend list reports."
     };
-    let total = stats.direct_links + stats.relayed_links;
-    let direct = if total > 0 {
-        format!("{} of {}", stats.direct_links, total)
+
+    let mut out = format!(r#"<h1>{heading}</h1><p class="sub">{sub}</p>"#);
+
+    if let Some(account) = account {
+        out.push_str(&format!(
+            r#"<div class="panel"><table>
+<tr><th>Username</th><td><code>{}</code></td></tr>
+<tr><th>Display name</th><td>{}</td></tr>
+<tr><th>Email</th><td>{}</td></tr>
+</table></div>"#,
+            escape(account.handle.as_str()),
+            escape(&account.display_name),
+            account
+                .email
+                .as_deref()
+                .map(escape)
+                .unwrap_or_else(|| r#"<span class="tag">none</span>"#.into()),
+        ));
+    }
+
+    out.push_str(&format!(
+        "<h2>{}</h2>",
+        if account.is_some() { "Consoles" } else { "Console" }
+    ));
+    if consoles.is_empty() {
+        out.push_str(
+            r#"<div class="panel"><p class="tag">No consoles linked yet.
+<a href="/settings">Link one</a> to start playing under this name.</p></div>"#,
+        );
+    } else {
+        out.push_str(r#"<div class="panel"><table>
+<tr><th>Platform</th><th>Identity</th><th>Friend-list name</th><th class="num">Hosted</th><th class="num">Joined</th></tr>"#);
+        for (identity, stats) in consoles {
+            out.push_str(&format!(
+                r#"<tr><td>{}</td><td><code>{}</code></td><td>{}</td>
+<td class="num">{}</td><td class="num">{}</td></tr>"#,
+                escape(identity.platform_id.platform().tag()),
+                escape(&identity.platform_id.pretty()),
+                identity
+                    .platform_name
+                    .as_deref()
+                    .map(escape)
+                    .unwrap_or_else(|| r#"<span class="tag">not reported</span>"#.into()),
+                stats.sessions_hosted,
+                stats.sessions_joined,
+            ));
+        }
+        out.push_str("</table></div>");
+    }
+
+    // Totalled across every console, which is the number an account is for.
+    let total: PlayStats = consoles.iter().fold(PlayStats::default(), |mut acc, (_, s)| {
+        acc.sessions_hosted += s.sessions_hosted;
+        acc.sessions_joined += s.sessions_joined;
+        acc.direct_links += s.direct_links;
+        acc.relayed_links += s.relayed_links;
+        acc.seconds_online += s.seconds_online;
+        acc
+    });
+    let links = total.direct_links + total.relayed_links;
+    let direct = if links > 0 {
+        format!("{} of {}", total.direct_links, links)
     } else {
         "—".into()
     };
-    format!(
-        r#"<h1>{heading}</h1>
-<p class="sub">{}</p>
-<div class="panel"><table>
-<tr><th>Console</th><td><code>{}</code></td></tr>
-{account_row}
-<tr><th>Friend-list name</th><td>{}</td></tr>
-</table></div>
-<h2>Play</h2>
-<div class="panel"><table>
+    out.push_str(&format!(
+        r#"<h2>Play</h2><div class="panel"><table>
 <tr><th>Sessions hosted</th><td class="num">{}</td></tr>
 <tr><th>Sessions joined</th><td class="num">{}</td></tr>
 <tr><th>Connected directly</th><td class="num">{direct}</td></tr>
 <tr><th>Hours online</th><td class="num">{:.1}</td></tr>
 </table></div>"#,
-        if name.is_account() {
-            "Signed in with an account, so this name is used on every linked console."
-        } else {
-            "No account yet, so this is the name your console's friend list reports."
-        },
-        escape(&identity.platform_id.pretty()),
-        identity
-            .platform_name
-            .as_deref()
-            .map(escape)
-            .unwrap_or_else(|| r#"<span class="tag">not reported</span>"#.into()),
-        stats.sessions_hosted,
-        stats.sessions_joined,
-        stats.seconds_online as f64 / 3600.0,
-    )
+        total.sessions_hosted,
+        total.sessions_joined,
+        total.seconds_online as f64 / 3600.0,
+    ));
+    out
 }
 
+/// Settings. Reached only with an account; a console-only session is sent to
+/// register or sign in first, because there is nothing here it could change.
 pub fn settings(
-    account: Option<&Account>,
+    account: &Account,
     linked: &[Identity],
-    current: &Identity,
     error: Option<&str>,
     notice: Option<&str>,
 ) -> String {
@@ -197,75 +297,77 @@ pub fn settings(
         out.push_str(&format!(r#"<p style="color:var(--accent)">{}</p>"#, escape(n)));
     }
 
-    match account {
-        None => {
-            out.push_str(
-                r#"<p class="sub">You do not have an account yet. Your consoles work without
-one; an account gives you a single name across all of them.</p>
-<div class="panel"><h2>Create an account</h2>
-<form method="post" action="/settings/create">
-<label for="handle">Handle — unique, letters, digits and underscores</label>
-<input id="handle" name="handle" required minlength="3" maxlength="20" autocomplete="off">
-<label for="display" style="margin-top:12px">Display name — what other players see</label>
-<input id="display" name="display" required maxlength="32" autocomplete="off">
-<p><button type="submit">Create</button></p>
-</form></div>"#,
-            );
-        }
-        Some(a) => {
-            out.push_str(&format!(
-                r#"<div class="panel"><h2>Name</h2>
-<p class="tag">Handle <code>{}</code> — permanent.</p>
+    out.push_str(&format!(
+        r#"<div class="panel"><h2>Name</h2>
+<p class="tag">Username <code>{}</code> &mdash; permanent.</p>
 <form method="post" action="/settings/name">
 <label for="display">Display name</label>
-<input id="display" name="display" value="{}" required maxlength="32">
+<input id="display" name="display" value="{}" required maxlength="{}">
 <p><button type="submit">Save</button></p>
-</form></div>"#,
-                escape(a.handle.as_str()),
-                escape(&a.display_name)
-            ));
+</form></div>
 
-            out.push_str(r#"<div class="panel"><h2>Linked consoles</h2><table>
+<div class="panel"><h2>Email</h2>
+<p class="tag">Optional, and nothing is sent to it yet. Clear the box to remove it.</p>
+<form method="post" action="/settings/email">
+<label for="email">Email address</label>
+<input id="email" name="email" type="email" value="{}" maxlength="254">
+<p><button type="submit">Save</button></p>
+</form></div>
+
+<div class="panel"><h2>Password</h2>
+<form method="post" action="/settings/password">
+<label for="current">Current password</label>
+<input id="current" name="current" type="password" autocomplete="current-password" required>
+<label for="fresh" style="margin-top:12px">New password</label>
+<input id="fresh" name="fresh" type="password" autocomplete="new-password" required minlength="{}">
+<label for="confirm" style="margin-top:12px">New password again</label>
+<input id="confirm" name="confirm" type="password" autocomplete="new-password" required>
+<p><button type="submit">Change password</button></p>
+</form></div>"#,
+        escape(account.handle.as_str()),
+        escape(&account.display_name),
+        MAX_DISPLAY_NAME_LEN,
+        account.email.as_deref().map(escape).unwrap_or_default(),
+        crate::identity::password::MIN_LEN,
+    ));
+
+    out.push_str(r#"<div class="panel"><h2>Linked consoles</h2><table>
 <tr><th>Platform</th><th>Identity</th><th>Name</th><th></th></tr>"#);
-            for identity in linked {
-                let is_current = identity.platform_id == current.platform_id;
-                let action = if linked.len() > 1 && !is_current {
-                    format!(
-                        r#"<form method="post" action="/settings/unlink" style="margin:0">
+    if linked.is_empty() {
+        out.push_str(r#"<tr><td colspan="4" class="tag">None yet.</td></tr>"#);
+    }
+    for identity in linked {
+        let action = format!(
+            r#"<form method="post" action="/settings/unlink" style="margin:0">
 <input type="hidden" name="identity" value="{}">
 <button class="quiet" type="submit">Unlink</button></form>"#,
-                        escape(&identity.platform_id.canonical())
-                    )
-                } else if is_current {
-                    r#"<span class="tag">this one</span>"#.to_string()
-                } else {
-                    r#"<span class="tag">last one</span>"#.to_string()
-                };
-                out.push_str(&format!(
-                    "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{action}</td></tr>",
-                    escape(identity.platform_id.platform().tag()),
-                    escape(&identity.platform_id.pretty()),
-                    identity
-                        .platform_name
-                        .as_deref()
-                        .map(escape)
-                        .unwrap_or_else(|| "—".into()),
-                ));
-            }
-            out.push_str("</table></div>");
+            escape(&identity.platform_id.canonical())
+        );
+        out.push_str(&format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{action}</td></tr>",
+            escape(identity.platform_id.platform().tag()),
+            escape(&identity.platform_id.pretty()),
+            identity
+                .platform_name
+                .as_deref()
+                .map(escape)
+                .unwrap_or_else(|| "—".into()),
+        ));
+    }
+    out.push_str("</table></div>");
 
-            out.push_str(
-                r#"<div class="panel"><h2>Link another console</h2>
-<p class="tag">Get a link code on the other console, then type it here. It joins
-this account and starts using this name.</p>
+    out.push_str(
+        r#"<div class="panel"><h2>Link a console</h2>
+<p class="tag">On the console, open Multiplayer &rarr; Internet &rarr; Link this
+console. It shows an eight-character code; type it here. The console then plays
+under this account's name.</p>
 <form method="post" action="/settings/link">
 <label for="code">Link code</label>
-<input id="code" name="code" autocomplete="off" placeholder="ABCD2345" required>
+<input id="code" name="code" autocomplete="off" autocapitalize="characters"
+       spellcheck="false" placeholder="ABCD2345" required>
 <p><button type="submit">Link</button></p>
 </form></div>"#,
-            );
-        }
-    }
+    );
     out
 }
 
@@ -308,7 +410,7 @@ mod tests {
             account: None,
         };
         let name = crate::identity::account::resolve_display_name(&identity, None);
-        let html = profile(&name, &identity, None, &PlayStats::default());
+        let html = profile(&name, None, &[(identity, PlayStats::default())]);
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(html.contains("&lt;img src=x"));
     }
@@ -316,6 +418,7 @@ mod tests {
     #[test]
     fn the_shell_switches_its_nav_on_sign_in() {
         assert!(shell("T", false, "").contains("/login"));
+        assert!(shell("T", false, "").contains("/register"));
         assert!(!shell("T", false, "").contains("/settings"));
         assert!(shell("T", true, "").contains("/settings"));
         assert!(shell("T", true, "").contains("/logout"));

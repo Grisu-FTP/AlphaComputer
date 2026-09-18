@@ -1,4 +1,9 @@
-//! The website: sign in with a link code, see your stats, manage your account.
+//! The website: register, sign in, see your stats, link your consoles.
+//!
+//! **Two ways in, one session type.** A username and password give an account
+//! session; a link code from a console gives a console session, which is also
+//! an account session once that console has been linked. Either way the handler
+//! asks [`linkcode::whoami`] and gets a [`Viewer`].
 
 use std::sync::{Arc, Mutex};
 
@@ -9,11 +14,14 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Deserialize;
 
-use crate::db::Db;
-use crate::identity::account::{clean_display_name, resolve_display_name, Handle, Identity};
+use crate::db::{Db, PlayStats};
+use crate::identity::account::{
+    clean_display_name, resolve_display_name, Account, DisplayName, Handle, Identity,
+};
+use crate::identity::password;
 use crate::identity::platform_id::PlatformId;
 use crate::rendezvous::server::Rendezvous;
-use crate::web::linkcode;
+use crate::web::linkcode::{self, Viewer};
 use crate::web::pages;
 
 const COOKIE: &str = "ac_session";
@@ -27,12 +35,15 @@ pub struct WebState {
 pub fn router(state: WebState) -> Router {
     Router::new()
         .route("/", get(home))
-        .route("/login", get(login_page).post(login_submit))
+        .route("/register", get(register_page).post(register_submit))
+        .route("/login", get(login_page).post(login_password))
+        .route("/login/code", post(login_code))
         .route("/logout", get(logout))
         .route("/me", get(profile))
         .route("/settings", get(settings))
-        .route("/settings/create", post(create_account))
         .route("/settings/name", post(set_name))
+        .route("/settings/email", post(set_email))
+        .route("/settings/password", post(set_password))
         .route("/settings/link", post(link_console))
         .route("/settings/unlink", post(unlink_console))
         .route("/healthz", get(|| async { "ok" }))
@@ -49,13 +60,40 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
         .map(|(_, value)| value.to_string())
 }
 
-fn signed_in(state: &WebState, headers: &HeaderMap) -> Option<PlatformId> {
+fn viewer(state: &WebState, headers: &HeaderMap) -> Option<Viewer> {
     let token = session_token(headers)?;
     linkcode::whoami(&state.db, &token).ok().flatten()
 }
 
 fn page(title: &str, signed_in: bool, body: String) -> Response {
     Html(pages::shell(title, signed_in, &body)).into_response()
+}
+
+fn internal_error() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        page("Error", false, pages::message("Something broke", "Try again in a moment.")),
+    )
+        .into_response()
+}
+
+/// Sets the session cookie and sends the browser on.
+///
+/// `HttpOnly` because no script here needs it; `SameSite=Lax` because every
+/// state change is a same-site POST. `Secure` is not set: the server may be
+/// reached over plain HTTP on a LAN, and a reverse proxy doing TLS adds it.
+fn sign_in_and_redirect(token: &str, to: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::SET_COOKIE,
+        format!(
+            "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+            linkcode::SESSION_TTL_SECONDS
+        )
+        .parse()
+        .expect("a header we built ourselves"),
+    );
+    (headers, Redirect::to(to)).into_response()
 }
 
 async fn home(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -66,16 +104,89 @@ async fn home(State(state): State<WebState>, headers: HeaderMap) -> Response {
     };
     page(
         "Home",
-        signed_in(&state, &headers).is_some(),
+        viewer(&state, &headers).is_some(),
         pages::home(&totals, sessions, relays),
     )
 }
 
-async fn login_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if signed_in(&state, &headers).is_some() {
+// ---------------------------------------------------------------- registering
+
+#[derive(Deserialize)]
+struct RegisterForm {
+    username: String,
+    display: String,
+    #[serde(default)]
+    email: String,
+    password: String,
+    confirm: String,
+}
+
+async fn register_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if viewer(&state, &headers).is_some() {
         return Redirect::to("/me").into_response();
     }
-    page("Sign in", false, pages::login(None))
+    page("Register", false, pages::register(None, "", "", ""))
+}
+
+async fn register_submit(
+    State(state): State<WebState>,
+    Form(form): Form<RegisterForm>,
+) -> Response {
+    // Everything the player typed is kept on a re-render except the passwords,
+    // which are retyped -- putting a password back into HTML would print it in
+    // the page source and in any proxy's logs.
+    let refill = |error: String| -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            page(
+                "Register",
+                false,
+                pages::register(Some(&error), &form.username, &form.display, &form.email),
+            ),
+        )
+            .into_response()
+    };
+
+    let handle = match Handle::new(&form.username) {
+        Ok(handle) => handle,
+        Err(e) => return refill(e.to_string()),
+    };
+    let display = match clean_display_name(&form.display) {
+        Ok(name) => name,
+        Err(e) => return refill(e.to_string()),
+    };
+    let email = match password::clean_email(&form.email) {
+        Ok(email) => email,
+        Err(e) => return refill(e.to_string()),
+    };
+    let hash = match password::prepare(&form.password, &form.confirm) {
+        Ok(hash) => hash,
+        Err(e) => return refill(e.to_string()),
+    };
+
+    let account = match state
+        .db
+        .register_account(&handle, &display, &hash, email.as_deref())
+    {
+        Ok(account) => account,
+        Err(e) => return refill(e.to_string()),
+    };
+    match linkcode::open_account_session(&state.db, account.id) {
+        // Straight to settings: the next thing a new account needs is a console.
+        Ok(token) => sign_in_and_redirect(&token, "/settings"),
+        Err(e) => {
+            tracing::error!(error = %e, "opening a session after registration");
+            internal_error()
+        }
+    }
+}
+
+// ------------------------------------------------------------------ signing in
+
+#[derive(Deserialize)]
+struct PasswordForm {
+    username: String,
+    password: String,
 }
 
 #[derive(Deserialize)]
@@ -83,10 +194,51 @@ struct CodeForm {
     code: String,
 }
 
-async fn login_submit(
+async fn login_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if viewer(&state, &headers).is_some() {
+        return Redirect::to("/me").into_response();
+    }
+    page("Sign in", false, pages::login(None))
+}
+
+fn login_failed() -> Response {
+    // **One message for both halves.** Saying which of the username and the
+    // password was wrong would turn this form into a username oracle.
+    (
+        StatusCode::UNAUTHORIZED,
+        page(
+            "Sign in",
+            false,
+            pages::login(Some("That username and password do not match.")),
+        ),
+    )
+        .into_response()
+}
+
+async fn login_password(
     State(state): State<WebState>,
-    Form(form): Form<CodeForm>,
+    Form(form): Form<PasswordForm>,
 ) -> Response {
+    match state
+        .db
+        .verify_password_login(&form.username, &form.password)
+    {
+        Ok(Some(account)) => match linkcode::open_account_session(&state.db, account.id) {
+            Ok(token) => sign_in_and_redirect(&token, "/me"),
+            Err(e) => {
+                tracing::error!(error = %e, "opening a session after sign-in");
+                internal_error()
+            }
+        },
+        Ok(None) => login_failed(),
+        Err(e) => {
+            tracing::error!(error = %e, "verifying a password");
+            internal_error()
+        }
+    }
+}
+
+async fn login_code(State(state): State<WebState>, Form(form): Form<CodeForm>) -> Response {
     let identity = match linkcode::redeem(&state.db, &form.code) {
         Ok(id) => id,
         Err(e) => {
@@ -97,27 +249,13 @@ async fn login_submit(
                 .into_response()
         }
     };
-    let token = match linkcode::open_web_session(&state.db, &identity) {
-        Ok(token) => token,
+    match linkcode::open_console_session(&state.db, &identity) {
+        Ok(token) => sign_in_and_redirect(&token, "/me"),
         Err(e) => {
-            tracing::error!(error = %e, "opening a web session");
-            return internal_error();
+            tracing::error!(error = %e, "opening a console session");
+            internal_error()
         }
-    };
-    let mut headers = HeaderMap::new();
-    // `HttpOnly` because no script here needs it; `SameSite=Lax` because every
-    // state change is a same-site POST. `Secure` is not set: the server may be
-    // reached over plain HTTP on a LAN, and a reverse proxy doing TLS can add it.
-    headers.insert(
-        header::SET_COOKIE,
-        format!(
-            "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-            linkcode::SESSION_TTL_SECONDS
-        )
-        .parse()
-        .expect("a header we built ourselves"),
-    );
-    (headers, Redirect::to("/me")).into_response()
+    }
 }
 
 async fn logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -134,109 +272,108 @@ async fn logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
     (out, Redirect::to("/")).into_response()
 }
 
-fn internal_error() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        page("Error", false, pages::message("Something broke", "Try again in a moment.")),
-    )
-        .into_response()
+// --------------------------------------------------------------------- pages
+
+/// Any signed-in viewer, account or bare console.
+fn require_viewer(state: &WebState, headers: &HeaderMap) -> Result<Viewer, Box<Response>> {
+    match viewer(state, headers) {
+        Some(v) if v.is_signed_in() => Ok(v),
+        _ => Err(Box::new(Redirect::to("/login").into_response())),
+    }
 }
 
-/// The `Err` side is boxed: a `Response` is large and this `Result` is returned
-/// from every page handler, so an unboxed one would widen each of their frames.
-fn require_identity(
-    state: &WebState,
-    headers: &HeaderMap,
-) -> Result<Identity, Box<Response>> {
-    let Some(platform_id) = signed_in(state, headers) else {
-        return Err(Box::new(Redirect::to("/login").into_response()));
+/// A viewer that has an account. Everything on the settings page needs one.
+fn require_account(state: &WebState, headers: &HeaderMap) -> Result<Account, Box<Response>> {
+    let viewer = require_viewer(state, headers)?;
+    let Some(id) = viewer.account else {
+        return Err(Box::new(
+            page(
+                "Settings",
+                true,
+                pages::message(
+                    "This console has no account",
+                    "Register an account or sign in to one, then link this console to it.",
+                ),
+            )
+            .into_response(),
+        ));
     };
-    match state.db.identity(&platform_id) {
-        Ok(Some(identity)) => Ok(identity),
+    match state.db.account(id) {
+        Ok(Some(account)) => Ok(account),
         Ok(None) => Err(Box::new(Redirect::to("/login").into_response())),
         Err(e) => {
-            tracing::error!(error = %e, "reading an identity");
+            tracing::error!(error = %e, "reading an account");
             Err(Box::new(internal_error()))
         }
     }
 }
 
+/// The consoles a viewer's profile should show, with their counters.
+fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<(Identity, PlayStats)> {
+    let identities = match viewer.account {
+        Some(account) => state.db.identities_for(account).unwrap_or_default(),
+        None => viewer
+            .console
+            .as_ref()
+            .and_then(|id| state.db.identity(id).ok().flatten())
+            .into_iter()
+            .collect(),
+    };
+    identities
+        .into_iter()
+        .map(|identity| {
+            let stats = state
+                .db
+                .stats_for(&identity.platform_id)
+                .unwrap_or_default();
+            (identity, stats)
+        })
+        .collect()
+}
+
 async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    let identity = match require_identity(&state, &headers) {
-        Ok(identity) => identity,
+    let viewer = match require_viewer(&state, &headers) {
+        Ok(viewer) => viewer,
         Err(response) => return *response,
     };
-    let account = identity
-        .account
-        .and_then(|id| state.db.account(id).ok().flatten());
-    let stats = state.db.stats_for(&identity.platform_id).unwrap_or_default();
-    let name = resolve_display_name(&identity, account.as_ref());
-    page(
-        "Profile",
-        true,
-        pages::profile(&name, &identity, account.as_ref(), &stats),
-    )
+    let account = viewer.account.and_then(|id| state.db.account(id).ok().flatten());
+    let consoles = consoles_for(&state, &viewer);
+
+    // With an account the name is the account's; without one it comes from
+    // whichever console is signed in.
+    let name = match (&account, consoles.first()) {
+        (Some(account), _) => DisplayName::Account {
+            handle: account.handle.as_str().to_string(),
+            name: account.display_name.clone(),
+        },
+        (None, Some((identity, _))) => resolve_display_name(identity, None),
+        (None, None) => return Redirect::to("/login").into_response(),
+    };
+    page("Profile", true, pages::profile(&name, account.as_ref(), &consoles))
 }
 
 fn settings_page(
     state: &WebState,
-    identity: &Identity,
+    account: &Account,
     error: Option<&str>,
     notice: Option<&str>,
 ) -> Response {
-    let account = identity
-        .account
-        .and_then(|id| state.db.account(id).ok().flatten());
-    let linked = match identity.account {
-        Some(id) => state.db.identities_for(id).unwrap_or_default(),
-        None => Vec::new(),
-    };
-    page(
-        "Settings",
-        true,
-        pages::settings(account.as_ref(), &linked, identity, error, notice),
-    )
+    let linked = state.db.identities_for(account.id).unwrap_or_default();
+    page("Settings", true, pages::settings(account, &linked, error, notice))
+}
+
+/// Re-reads the account so a page rendered after a change shows the new value.
+fn settings_after(state: &WebState, id: crate::identity::account::AccountId, notice: &str) -> Response {
+    match state.db.account(id) {
+        Ok(Some(account)) => settings_page(state, &account, None, Some(notice)),
+        _ => internal_error(),
+    }
 }
 
 async fn settings(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    match require_identity(&state, &headers) {
-        Ok(identity) => settings_page(&state, &identity, None, None),
+    match require_account(&state, &headers) {
+        Ok(account) => settings_page(&state, &account, None, None),
         Err(response) => *response,
-    }
-}
-
-#[derive(Deserialize)]
-struct CreateForm {
-    handle: String,
-    display: String,
-}
-
-async fn create_account(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Form(form): Form<CreateForm>,
-) -> Response {
-    let identity = match require_identity(&state, &headers) {
-        Ok(identity) => identity,
-        Err(response) => return *response,
-    };
-    if identity.account.is_some() {
-        return settings_page(&state, &identity, Some("You already have an account."), None);
-    }
-    let handle = match Handle::new(&form.handle) {
-        Ok(handle) => handle,
-        Err(e) => return settings_page(&state, &identity, Some(&e.to_string()), None),
-    };
-    let display = match clean_display_name(&form.display) {
-        Ok(name) => name,
-        Err(e) => return settings_page(&state, &identity, Some(&e.to_string()), None),
-    };
-    match state
-        .db
-        .create_account(&handle, &display, &identity.platform_id)
-    {
-        Ok(_) => Redirect::to("/settings").into_response(),
-        Err(e) => settings_page(&state, &identity, Some(&e.to_string()), None),
     }
 }
 
@@ -250,41 +387,99 @@ async fn set_name(
     headers: HeaderMap,
     Form(form): Form<NameForm>,
 ) -> Response {
-    let identity = match require_identity(&state, &headers) {
-        Ok(identity) => identity,
+    let account = match require_account(&state, &headers) {
+        Ok(account) => account,
         Err(response) => return *response,
     };
-    let Some(account) = identity.account else {
-        return settings_page(&state, &identity, Some("Create an account first."), None);
-    };
     match clean_display_name(&form.display) {
-        Ok(name) => {
-            let _ = state.db.set_display_name(account, &name);
-            settings_page(&state, &identity, None, Some("Saved."))
-        }
-        Err(e) => settings_page(&state, &identity, Some(&e.to_string()), None),
+        Ok(name) => match state.db.set_display_name(account.id, &name) {
+            Ok(()) => settings_after(&state, account.id, "Saved."),
+            Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
+        },
+        Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
     }
 }
+
+#[derive(Deserialize)]
+struct EmailForm {
+    #[serde(default)]
+    email: String,
+}
+
+async fn set_email(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<EmailForm>,
+) -> Response {
+    let account = match require_account(&state, &headers) {
+        Ok(account) => account,
+        Err(response) => return *response,
+    };
+    match password::clean_email(&form.email) {
+        Ok(email) => match state.db.set_email(account.id, email.as_deref()) {
+            Ok(()) => settings_after(
+                &state,
+                account.id,
+                if email.is_some() { "Email saved." } else { "Email removed." },
+            ),
+            Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
+        },
+        Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordForm {
+    current: String,
+    fresh: String,
+    confirm: String,
+}
+
+async fn set_password(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<ChangePasswordForm>,
+) -> Response {
+    let account = match require_account(&state, &headers) {
+        Ok(account) => account,
+        Err(response) => return *response,
+    };
+    // **The current password is checked even though the session is valid.** A
+    // browser left open should not be enough to lock its owner out.
+    let stored = match state.db.password_hash(account.id) {
+        Ok(Some(stored)) => stored,
+        _ => return internal_error(),
+    };
+    if !password::verify(&form.current, &stored) {
+        return settings_page(&state, &account, Some("That is not your current password."), None);
+    }
+    match password::prepare(&form.fresh, &form.confirm) {
+        Ok(hash) => match state.db.set_password_hash(account.id, &hash) {
+            Ok(()) => settings_after(&state, account.id, "Password changed."),
+            Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
+        },
+        Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
+    }
+}
+
+// ------------------------------------------------------------------- linking
 
 async fn link_console(
     State(state): State<WebState>,
     headers: HeaderMap,
     Form(form): Form<CodeForm>,
 ) -> Response {
-    let identity = match require_identity(&state, &headers) {
-        Ok(identity) => identity,
+    let account = match require_account(&state, &headers) {
+        Ok(account) => account,
         Err(response) => return *response,
-    };
-    let Some(account) = identity.account else {
-        return settings_page(&state, &identity, Some("Create an account first."), None);
     };
     let other = match linkcode::redeem(&state.db, &form.code) {
         Ok(other) => other,
-        Err(e) => return settings_page(&state, &identity, Some(&e.to_string()), None),
+        Err(e) => return settings_page(&state, &account, Some(&e.to_string()), None),
     };
-    match state.db.link_identity(&other, account) {
-        Ok(()) => settings_page(&state, &identity, None, Some("Console linked.")),
-        Err(e) => settings_page(&state, &identity, Some(&e.to_string()), None),
+    match state.db.link_identity(&other, account.id) {
+        Ok(()) => settings_after(&state, account.id, "Console linked."),
+        Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
     }
 }
 
@@ -298,31 +493,28 @@ async fn unlink_console(
     headers: HeaderMap,
     Form(form): Form<IdentityForm>,
 ) -> Response {
-    let identity = match require_identity(&state, &headers) {
-        Ok(identity) => identity,
+    let account = match require_account(&state, &headers) {
+        Ok(account) => account,
         Err(response) => return *response,
-    };
-    let Some(account) = identity.account else {
-        return settings_page(&state, &identity, Some("Create an account first."), None);
     };
     let target = match form.identity.parse::<PlatformId>() {
         Ok(target) => target,
-        Err(e) => return settings_page(&state, &identity, Some(&e.to_string()), None),
+        Err(e) => return settings_page(&state, &account, Some(&e.to_string()), None),
     };
     // **Only a console this account actually holds may be unlinked**, checked
     // here rather than trusting the form's hidden field.
     let owned = state
         .db
-        .identities_for(account)
+        .identities_for(account.id)
         .unwrap_or_default()
         .iter()
         .any(|i| i.platform_id == target);
     if !owned {
-        return settings_page(&state, &identity, Some("That console is not yours."), None);
+        return settings_page(&state, &account, Some("That console is not yours."), None);
     }
-    match state.db.unlink_identity(&target, account) {
-        Ok(()) => settings_page(&state, &identity, None, Some("Console unlinked.")),
-        Err(e) => settings_page(&state, &identity, Some(&e.to_string()), None),
+    match state.db.unlink_identity(&target, account.id) {
+        Ok(()) => settings_after(&state, account.id, "Console unlinked."),
+        Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
     }
 }
 

@@ -45,8 +45,8 @@ Collisions are prevented by namespacing rather than by hoping:
 Steve#A1B2         ≠   Steve#C3D4             same name, different consoles
 ```
 
-Display names follow one rule: **the friend-list name until you make an account,
-the account name afterwards, everywhere at once.**
+Display names follow one rule: **the friend-list name until you link the console
+to an account, the account name afterwards, everywhere at once.**
 
 The residual risk — squatting an identity whose owner has never connected — is
 real, bounded, and written down in [docs/identity.md](docs/identity.md) rather
@@ -54,13 +54,20 @@ than papered over.
 
 ## Getting in, as a player
 
-No password. The console is the credential.
+1. **Register** on the website — username, password, and an optional email.
+2. On the console: **Multiplayer → Internet → Link this console**. It shows eight
+   characters.
+3. Type them into **Settings → Link a console**.
 
-1. On the console: **Multiplayer → Internet → Link this console**.
-2. It shows eight characters.
-3. Type them into the website.
+That console now plays under your account's name, as does every other one you
+link. The code lasts ten minutes and works once.
 
-That code lasts ten minutes and works once.
+You do not need an account to play at all — a console works on its own under its
+friend-list name. An account is what makes several consoles one player.
+
+Passwords are Argon2id. Login spends the same time whether or not the username
+exists, and says the same thing when either half is wrong, so the form is not a
+username oracle.
 
 ## Build and run
 
@@ -79,7 +86,7 @@ trade.
 ## Layout
 
 ```
-src/identity/   platform ids, TOFU auth, accounts and linking
+src/identity/   platform ids, TOFU auth, passwords, accounts and linking
 src/wire/       the console protocol: bounds-checked codec and message set
 src/rendezvous/ the control plane and the punch coordinator
 src/relay/      the blind forwarder and its budgets
@@ -99,7 +106,7 @@ src/db.rs       SQLite, one file
 
 ## State
 
-**98 tests pass. Nothing has run against a real console.** Every claim here about
+**124 tests pass. Nothing has run against a real console.** Every claim here about
 the 3DS side is read off devkitPro headers on the development machine and cited
 where it is made; the client half of this protocol does not exist yet.
 

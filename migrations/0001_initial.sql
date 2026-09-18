@@ -2,23 +2,34 @@
 --
 -- Two tables carry identity and they are deliberately separate: an `identity`
 -- is a console, created for you the first time you connect; an `account` is
--- something you make on the website, and several consoles may point at one.
--- A player who never visits the website has identities and no account, which
--- works completely.
+-- something you register on the website with a username and password, and
+-- several consoles may point at one. A player who never visits the website has
+-- identities and no account, which works completely.
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS account (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    -- Folded to lowercase. This is the uniqueness key; `handle` is decoration.
+    -- Folded to lowercase. This is the uniqueness key and the login username;
+    -- `handle` is the same string with the capitals the player typed.
     handle_folded TEXT    NOT NULL UNIQUE,
     handle        TEXT    NOT NULL,
     display_name  TEXT    NOT NULL,
+    -- An Argon2id PHC string, carrying its own salt and parameters. Never a
+    -- bare digest.
+    password_hash TEXT    NOT NULL,
+    -- Optional, and nothing is sent to it yet. Folded to lowercase; the partial
+    -- index below makes it unique among the addresses that are set, while any
+    -- number of accounts may have none.
+    email         TEXT,
     created_at    INTEGER NOT NULL,
     -- An admin flag, set by hand. There is no way to grant it from the website.
     is_admin      INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS account_email
+    ON account(email) WHERE email IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS identity (
     -- `3ds`, `wiiu`, `pc`. The namespace is half the primary key, which is what
@@ -52,14 +63,21 @@ CREATE TABLE IF NOT EXISTS link_code (
 
 CREATE INDEX IF NOT EXISTS link_code_expiry ON link_code(expires_at);
 
+-- A browser session belongs to an account, to a bare console, or to both.
+--
+-- Signing in with a username and password gives an account session with no
+-- console attached. Redeeming a link code gives a console session, which is
+-- also an account session when that console is already linked -- so a player
+-- who has linked their 3DS can sign in from it without typing a password.
+-- At least one of the two must be set; the CHECK is what says so.
 CREATE TABLE IF NOT EXISTS web_session (
-    token      TEXT    PRIMARY KEY,
-    account_id INTEGER REFERENCES account(id) ON DELETE CASCADE,
-    -- A console may be logged in before it has an account, to create one.
-    platform    TEXT   NOT NULL,
-    platform_id TEXT   NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    token       TEXT    PRIMARY KEY,
+    account_id  INTEGER REFERENCES account(id) ON DELETE CASCADE,
+    platform    TEXT,
+    platform_id TEXT,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    CHECK (account_id IS NOT NULL OR (platform IS NOT NULL AND platform_id IS NOT NULL))
 );
 
 CREATE INDEX IF NOT EXISTS web_session_expiry ON web_session(expires_at);

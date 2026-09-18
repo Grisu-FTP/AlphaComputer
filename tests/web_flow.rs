@@ -1,0 +1,352 @@
+//! The website flow the player actually walks: register, sign in, link a
+//! console. Driven through the real router, so the forms, the redirects and the
+//! cookie are all exercised rather than only the functions behind them.
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use tower::ServiceExt;
+
+use alphacomputer::db::Db;
+use alphacomputer::identity::auth::PublicKey;
+use alphacomputer::identity::platform_id::{friend_code_for, Platform, PlatformId};
+use alphacomputer::rendezvous::server::Rendezvous;
+use alphacomputer::web::linkcode;
+use alphacomputer::web::routes::{router, WebState};
+
+struct Site {
+    app: Router,
+    db: Arc<Db>,
+}
+
+impl Site {
+    fn new() -> Self {
+        let db = Arc::new(Db::in_memory().unwrap());
+        let rendezvous = Arc::new(Mutex::new(Rendezvous::new(
+            Arc::clone(&db),
+            16,
+            4,
+            true,
+            None,
+        )));
+        let app = router(WebState { db: Arc::clone(&db), rendezvous });
+        Self { app, db }
+    }
+
+    async fn get(&self, uri: &str, cookie: Option<&str>) -> (StatusCode, String, Option<String>) {
+        let mut req = Request::builder().uri(uri);
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, format!("ac_session={cookie}"));
+        }
+        self.send(req.body(Body::empty()).unwrap()).await
+    }
+
+    async fn post(
+        &self,
+        uri: &str,
+        form: &str,
+        cookie: Option<&str>,
+    ) -> (StatusCode, String, Option<String>) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, format!("ac_session={cookie}"));
+        }
+        self.send(req.body(Body::from(form.to_string())).unwrap()).await
+    }
+
+    /// Returns the status, the body, and the session token the response set.
+    async fn send(&self, req: Request<Body>) -> (StatusCode, String, Option<String>) {
+        let response = self.app.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let token = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("ac_session="))
+            .map(|v| v.split(';').next().unwrap_or("").to_string())
+            .filter(|t| !t.is_empty());
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).to_string(), token)
+    }
+
+    /// A console that has logged in over UDP and asked for a link code.
+    fn console_code(&self, principal: u32, name: &str) -> (PlatformId, String) {
+        use ed25519_dalek::SigningKey;
+        let code = format!("{:012}", friend_code_for(principal));
+        let id = PlatformId::new(Platform::Ctr, &code).unwrap();
+        let signing = SigningKey::from_bytes(&[(principal & 0xFF) as u8; 32]);
+        let key = PublicKey::from_bytes(signing.verifying_key().as_bytes()).unwrap();
+        self.db.record_login(&id, &key, Some(name), true).unwrap();
+        let (code, _) = linkcode::issue(&self.db, &id).unwrap();
+        (id, code)
+    }
+}
+
+const GOOD: &str =
+    "username=Grisu&display=Grisu+the+Builder&email=grisu%40example.com\
+     &password=a+good+long+password&confirm=a+good+long+password";
+
+#[tokio::test]
+async fn register_then_sign_in_then_link_a_console() {
+    let site = Site::new();
+
+    // Register. A new account is sent to settings, because a console is the
+    // next thing it needs.
+    let (status, _, token) = site.post("/register", GOOD, None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let token = token.expect("registering signs you in");
+
+    let (status, body, _) = site.get("/settings", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Link a console"), "settings should offer linking");
+    assert!(body.contains("None yet."), "no consoles linked at first");
+
+    // The profile shows the account name, not a console's.
+    let (_, body, _) = site.get("/me", Some(&token)).await;
+    assert!(body.contains("Grisu the Builder"));
+    assert!(body.contains("grisu@example.com"));
+
+    // Link a console with the code it printed.
+    let (console, code) = site.console_code(0x1111_1111, "MiiName");
+    let (status, body, _) = site
+        .post("/settings/link", &format!("code={code}"), Some(&token))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Console linked."), "{body}");
+    assert!(body.contains("MiiName"), "the linked console is listed");
+
+    let linked = site.db.identity(&console).unwrap().unwrap();
+    assert!(linked.account.is_some(), "the console now belongs to the account");
+
+    // And the console's own stats appear on the account's profile.
+    let (_, body, _) = site.get("/me", Some(&token)).await;
+    assert!(body.contains(&console.pretty()), "{body}");
+}
+
+#[tokio::test]
+async fn signing_in_with_a_username_and_password_works_and_wrong_ones_do_not() {
+    let site = Site::new();
+    site.post("/register", GOOD, None).await;
+
+    let (status, _, token) = site
+        .post("/login", "username=Grisu&password=a+good+long+password", None)
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(token.is_some());
+
+    // The username is case-insensitive.
+    let (status, _, _) = site
+        .post("/login", "username=GRISU&password=a+good+long+password", None)
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // **One message for a bad password and for a username that does not exist**,
+    // so the form is not a username oracle.
+    let (wrong_status, wrong_body, wrong_token) = site
+        .post("/login", "username=Grisu&password=not+the+password", None)
+        .await;
+    let (missing_status, missing_body, _) = site
+        .post("/login", "username=Nobody&password=not+the+password", None)
+        .await;
+    assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing_status, StatusCode::UNAUTHORIZED);
+    assert!(wrong_token.is_none(), "a failed sign-in sets no cookie");
+    assert_eq!(
+        wrong_body.contains("do not match"),
+        missing_body.contains("do not match"),
+        "the two failures must read the same"
+    );
+}
+
+#[tokio::test]
+async fn registration_refuses_bad_input_and_keeps_what_was_typed() {
+    let site = Site::new();
+
+    let cases = [
+        ("username=ab&display=D&email=&password=a+good+long+password&confirm=a+good+long+password",
+         "3-20 characters"),
+        ("username=Grisu&display=D&email=&password=short&confirm=short", "at least 8"),
+        ("username=Grisu&display=D&email=&password=a+good+long+password&confirm=different",
+         "do not match"),
+        ("username=Grisu&display=D&email=nonsense&password=a+good+long+password&confirm=a+good+long+password",
+         "does not look like an email"),
+        ("username=Grisu&display=&email=&password=a+good+long+password&confirm=a+good+long+password",
+         "display name"),
+        ("username=admin&display=D&email=&password=a+good+long+password&confirm=a+good+long+password",
+         "reserved"),
+    ];
+    for (form, expected) in cases {
+        let (status, body, token) = site.post("/register", form, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{form}");
+        assert!(body.contains(expected), "expected {expected:?} in:\n{body}");
+        assert!(token.is_none(), "a refused registration signs nobody in");
+    }
+
+    // What was typed comes back; the password never does.
+    let (_, body, _) = site
+        .post(
+            "/register",
+            "username=Grisu&display=Grisu&email=a%40b.com&password=short&confirm=short",
+            None,
+        )
+        .await;
+    assert!(body.contains(r#"value="Grisu""#));
+    assert!(body.contains(r#"value="a@b.com""#));
+    assert!(!body.contains("short"), "a password must not be echoed into the page");
+}
+
+#[tokio::test]
+async fn a_taken_username_is_refused() {
+    let site = Site::new();
+    site.post("/register", GOOD, None).await;
+    let (status, body, _) = site
+        .post(
+            "/register",
+            "username=GRISU&display=Someone+Else&email=&password=another+long+password\
+             &confirm=another+long+password",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("taken"), "{body}");
+}
+
+#[tokio::test]
+async fn a_console_can_sign_in_with_a_code_and_link_afterwards() {
+    let site = Site::new();
+    let (console, code) = site.console_code(0x2222_2222, "Steve");
+
+    // A console with no account signs in and sees its own profile.
+    let (status, _, token) = site.post("/login/code", &format!("code={code}"), None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let console_token = token.expect("a code signs the console in");
+
+    let (_, body, _) = site.get("/me", Some(&console_token)).await;
+    assert!(body.contains("Steve#"), "an unlinked console shows a tagged name: {body}");
+
+    // Settings tells it to get an account rather than offering nothing.
+    let (_, body, _) = site.get("/settings", Some(&console_token)).await;
+    assert!(body.contains("no account"), "{body}");
+
+    // It registers, links itself with a fresh code, and the name changes.
+    let (_, _, account_token) = site.post("/register", GOOD, None).await;
+    let account_token = account_token.unwrap();
+    let (_, fresh) = {
+        let (_, code) = site.console_code(0x2222_2222, "Steve");
+        (0, code)
+    };
+    let (_, body, _) = site
+        .post("/settings/link", &format!("code={fresh}"), Some(&account_token))
+        .await;
+    assert!(body.contains("Console linked."), "{body}");
+
+    // **The console's own open session is upgraded without a re-login.**
+    let (_, body, _) = site.get("/me", Some(&console_token)).await;
+    assert!(body.contains("Grisu the Builder"), "{body}");
+    assert!(!body.contains("Steve#"), "the account name replaces the console's");
+    assert!(site.db.identity(&console).unwrap().unwrap().account.is_some());
+}
+
+#[tokio::test]
+async fn changing_a_password_needs_the_current_one() {
+    let site = Site::new();
+    let (_, _, token) = site.post("/register", GOOD, None).await;
+    let token = token.unwrap();
+
+    // A valid session is not enough on its own.
+    let (_, body, _) = site
+        .post(
+            "/settings/password",
+            "current=wrong&fresh=a+brand+new+password&confirm=a+brand+new+password",
+            Some(&token),
+        )
+        .await;
+    assert!(body.contains("not your current password"), "{body}");
+
+    let (_, body, _) = site
+        .post(
+            "/settings/password",
+            "current=a+good+long+password&fresh=a+brand+new+password\
+             &confirm=a+brand+new+password",
+            Some(&token),
+        )
+        .await;
+    assert!(body.contains("Password changed."), "{body}");
+
+    // The old one stops working and the new one starts.
+    let (status, _, _) = site
+        .post("/login", "username=Grisu&password=a+good+long+password", None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = site
+        .post("/login", "username=Grisu&password=a+brand+new+password", None)
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn signed_out_visitors_are_sent_to_sign_in() {
+    let site = Site::new();
+    for uri in ["/me", "/settings"] {
+        let (status, _, _) = site.get(uri, None).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{uri}");
+    }
+    // A forged cookie is not a session.
+    let (status, _, _) = site.get("/me", Some("deadbeef")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // The public pages still work.
+    let (status, body, _) = site.get("/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("/register"), "the nav offers registration");
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_session() {
+    let site = Site::new();
+    let (_, _, token) = site.post("/register", GOOD, None).await;
+    let token = token.unwrap();
+    assert_eq!(site.get("/me", Some(&token)).await.0, StatusCode::OK);
+
+    site.get("/logout", Some(&token)).await;
+    assert_eq!(
+        site.get("/me", Some(&token)).await.0,
+        StatusCode::SEE_OTHER,
+        "the token must stop working"
+    );
+}
+
+/// A link code belongs to one console and is spent once.
+#[tokio::test]
+async fn a_link_code_cannot_be_reused_to_link_a_second_account() {
+    let site = Site::new();
+    let (_, code) = site.console_code(0x3333_3333, "Steve");
+
+    let (_, _, first) = site.post("/register", GOOD, None).await;
+    let first = first.unwrap();
+    let (_, body, _) = site
+        .post("/settings/link", &format!("code={code}"), Some(&first))
+        .await;
+    assert!(body.contains("Console linked."));
+
+    let (_, _, second) = site
+        .post(
+            "/register",
+            "username=Other&display=Other&email=&password=another+long+password\
+             &confirm=another+long+password",
+            None,
+        )
+        .await;
+    let second = second.unwrap();
+    let (_, body, _) = site
+        .post("/settings/link", &format!("code={code}"), Some(&second))
+        .await;
+    assert!(body.contains("already been used"), "{body}");
+}

@@ -26,6 +26,8 @@ rather than implementing it.
 - **Nothing without the magic gets a reply.** The server must never be a UDP
   reflector. This was a real bug caught by a test, not a hypothetical.
 - **Escape everything on the way into HTML.** Mii names are attacker-controlled.
+- **Never echo a password back into a page**, and never let an auth failure say
+  which half was wrong. Both have tests; keep them passing.
 - **Comment the why, never the what.** Match the existing density: a comment
   earns its place by explaining a decision, a trap, or a thing that looks wrong
   and is not.
@@ -33,13 +35,14 @@ rather than implementing it.
 ## Tests
 
 ```sh
-cargo test              # 98, all of them fast
+cargo test              # 124, all of them fast
 cargo clippy --all-targets
 ```
 
-Unit tests live beside their module; `tests/end_to_end.rs` drives two consoles
-through the real handler with no sockets and is the one that catches wiring
-mistakes between modules. Add to it when you add a message.
+Unit tests live beside their module. `tests/end_to_end.rs` drives two consoles
+through the real handler with no sockets; `tests/web_flow.rs` drives the browser
+flow through the real router. Those two catch wiring mistakes between modules —
+add to them when you add a message or a route.
 
 Name a test after the property it defends, not the function it calls —
 `a_forged_friend_code_does_not_get_you_someone_elses_identity`, not `test_auth`.

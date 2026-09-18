@@ -397,12 +397,16 @@ fn linking_an_account_changes_the_name_the_server_reports() {
     let (_, before) = console.log_in(&mut server, now);
     assert!(before.starts_with("Grisu#"), "{before}");
 
-    db.create_account(
-        &Handle::new("Grisu").unwrap(),
-        "Grisu the Builder",
-        &console.identity,
-    )
-    .unwrap();
+    // Registered on the website, with no console involved, and linked after.
+    let account = db
+        .register_account(
+            &Handle::new("Grisu").unwrap(),
+            "Grisu the Builder",
+            &alphacomputer::identity::password::hash("a good long password").unwrap(),
+            Some("grisu@example.com"),
+        )
+        .unwrap();
+    db.link_identity(&console.identity, account.id).unwrap();
 
     let (first_claim, after) = console.log_in(&mut server, now);
     assert!(!first_claim);

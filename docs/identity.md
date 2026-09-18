@@ -97,21 +97,81 @@ cannot both exist; the capitals the player typed are kept for display).
 
 ## Accounts and linking
 
-An account is optional and is made on the website. A console that never visits it
-plays normally.
+An account is optional and is **registered on the website with a username and a
+password**. A console that never visits the site plays normally, under its
+friend-list name.
 
-- Sign-in is a **link code**: eight characters shown on the console, typed into
-  the site. No passwords — the console already passed a cryptographic challenge,
-  which is strictly stronger than anything typeable on a 3DS keyboard.
-- A code lasts ten minutes, works **once**, and issuing a new one retires the old.
-  Single use is enforced by the `used_at IS NULL` predicate inside the `UPDATE`,
-  not by a read-then-write that could interleave.
-- Linking a second console is the same act from the other direction: get a code
-  on console B, type it into the site while signed in as A.
+```
+register   username + password (+ optional email)   ->  account exists
+sign in    username + password                      ->  account session
+link       code shown on the console, typed in      ->  console joins the account
+```
+
+### Passwords
+
+Argon2id, via the `argon2` crate's recommended parameters. Stored as a PHC string
+(`$argon2id$v=19$m=...,t=...,p=...$salt$hash`), which carries its own salt and
+cost, so raising the cost later does not invalidate existing hashes.
+
+- **Length is the rule, not composition.** A floor of 8 characters, a cap of 256
+  so a request cannot make the server hash a megabyte, and a very small
+  blocklist. Forcing a digit and a symbol produces `Password1!` and buys nothing.
+- **Login spends the same time whether or not the account exists**
+  (`password::verify_dummy`). An early return on an unknown username would make
+  the form a username oracle, since a missing row answers instantly and a real
+  one costs an Argon2 verification. The dummy hash is computed once per process,
+  not per request, so the cost measured is verification and not hashing.
+- **One error message for both failures** — "that username and password do not
+  match" — for the same reason. There is a test asserting the two responses read
+  identically.
+- **Changing a password requires the current one**, even though the session is
+  already valid. A browser left open should not be enough to lock its owner out.
+- A stored hash that will not parse returns `false` rather than erroring: a
+  corrupt row fails closed.
+
+Email is optional, folded to lowercase, unique among the addresses that are set
+(a partial index, so any number of accounts may have none), and **nothing is sent
+to it yet**. It exists so password recovery has somewhere to go when it is built.
+
+### Link codes
+
+A link code is eight characters shown on the console. It proves possession of a
+console — the console already passed the Ed25519 challenge — and it is what binds
+that console to an account.
+
+- Ten minutes, **single use**, and issuing a new one retires the old. Single use
+  is enforced by the `used_at IS NULL` predicate *inside* the `UPDATE`, not by a
+  read-then-write that could interleave.
+- Same unambiguous alphabet as the join codes: no `O`/`0`, `I`/`1` or `U`.
+- **A code also signs you in.** Once a console is linked, redeeming a code gives
+  an account session — so a player can get at their profile from the console
+  without typing a password into a browser. Before it is linked, it gives a
+  console-only session that can see its own stats and is told to register.
+
+### Sessions
+
+One cookie, two kinds of session, distinguished by which columns are set:
+
+| Signed in by | `account_id` | `platform`/`platform_id` |
+|---|---|---|
+| username + password | set | null |
+| code, console linked | set | set |
+| code, console not linked | null | set |
+
+A `CHECK` constraint enforces that at least one side is present. `whoami`
+re-reads the console's *current* account rather than trusting the one frozen in
+the session row, so **linking a console upgrades a browser session that is
+already open**, with no re-login — tested.
+
+### Rules on linking
+
 - A console belongs to **at most one** account. Moving it is unlink-then-link, so
   it is always two deliberate steps.
-- **The last console cannot be unlinked** — a console is the only way in, so an
-  account with none would be unreachable forever.
+- At most 8 consoles per account.
+- Unlinking is allowed down to zero: an account is reached with a password, so
+  unlike the old console-only design it cannot strand itself.
+- Only a console the account actually holds may be unlinked — checked against the
+  database, not taken from the form's hidden field.
 
 ## Threats deliberately not addressed
 
@@ -121,3 +181,8 @@ plays normally.
   closed registration needs no attestation and actually works.
 - **A compromised server.** It can lie about who anyone is. Nothing here is
   end-to-end between consoles.
+- **Online password guessing.** There is no rate limit on `/login` yet. Argon2
+  makes each attempt cost real memory and time, which is a speed bump rather than
+  an answer; a per-address throttle is the obvious next thing and is not built.
+- **Password recovery.** There is none, because nothing can send email yet. An
+  account whose password is lost is an operator problem today.

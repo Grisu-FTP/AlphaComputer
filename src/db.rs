@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::identity::account::{Account, AccountError, AccountId, Handle, Identity};
 use crate::identity::auth::PublicKey;
+use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
 
 pub const SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
@@ -134,7 +135,7 @@ impl Db {
     pub fn account_by_handle(&self, handle: &str) -> Result<Option<Account>> {
         self.with(|conn| {
             conn.query_row(
-                "SELECT id, handle, display_name FROM account WHERE handle_folded = ?1",
+                "SELECT id, handle, display_name, email FROM account WHERE handle_folded = ?1",
                 params![handle.to_ascii_lowercase()],
                 map_account,
             )
@@ -143,14 +144,19 @@ impl Db {
         })
     }
 
-    /// Creates an account and links the console that is creating it. The two
-    /// happen in one transaction: an account with nothing linked to it could
-    /// never be logged into again.
-    pub fn create_account(
+    /// Registers an account from the website. **No console is involved** -- a
+    /// player signs up with a username and a password, and links consoles
+    /// afterwards.
+    ///
+    /// `password_hash` is already an Argon2id PHC string; this function never
+    /// sees a plaintext password, which is what keeps the hashing decision in
+    /// one place.
+    pub fn register_account(
         &self,
         handle: &Handle,
         display_name: &str,
-        first_identity: &PlatformId,
+        password_hash: &str,
+        email: Option<&str>,
     ) -> Result<Account> {
         let now = now_unix();
         self.with(|conn| {
@@ -162,21 +168,107 @@ impl Db {
             if taken {
                 return Err(AccountError::HandleTaken(handle.as_str().into()).into());
             }
+            if let Some(email) = email {
+                let used: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM account WHERE email = ?1)",
+                    params![email],
+                    |row| row.get(0),
+                )?;
+                if used {
+                    return Err(AccountError::EmailTaken.into());
+                }
+            }
             conn.execute(
-                "INSERT INTO account (handle_folded, handle, display_name, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![handle.folded(), handle.as_str(), display_name, now],
-            )?;
-            let id = AccountId(conn.last_insert_rowid());
-            conn.execute(
-                "UPDATE identity SET account_id = ?1 WHERE platform = ?2 AND platform_id = ?3",
-                params![id.0, first_identity.platform().tag(), first_identity.id()],
+                "INSERT INTO account
+                   (handle_folded, handle, display_name, password_hash, email, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    handle.folded(),
+                    handle.as_str(),
+                    display_name,
+                    password_hash,
+                    email,
+                    now
+                ],
             )?;
             Ok(Account {
-                id,
+                id: AccountId(conn.last_insert_rowid()),
                 handle: handle.clone(),
                 display_name: display_name.to_string(),
+                email: email.map(str::to_string),
             })
+        })
+    }
+
+    /// Checks a username and password.
+    ///
+    /// **The same work is done whether or not the account exists.** An early
+    /// return on an unknown username would make this a username oracle, since a
+    /// missing row answers instantly and a real one costs an Argon2
+    /// verification.
+    pub fn verify_password_login(&self, username: &str, password: &str) -> Result<Option<Account>> {
+        let row: Option<(Account, String)> = self.with(|conn| {
+            conn.query_row(
+                "SELECT id, handle, display_name, email, password_hash
+                 FROM account WHERE handle_folded = ?1",
+                params![username.trim().to_ascii_lowercase()],
+                |row| Ok((map_account(row)?, row.get::<_, String>(4)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })?;
+        Ok(match row {
+            Some((account, stored)) if password::verify(password, &stored) => Some(account),
+            Some(_) => None,
+            None => {
+                password::verify_dummy(password);
+                None
+            }
+        })
+    }
+
+    /// Replaces an account's password. The caller has already checked the old
+    /// one and hashed the new one.
+    pub fn set_password_hash(&self, account: AccountId, password_hash: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE account SET password_hash = ?1 WHERE id = ?2",
+                params![password_hash, account.0],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The stored hash, for checking a password the caller was given.
+    pub fn password_hash(&self, account: AccountId) -> Result<Option<String>> {
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT password_hash FROM account WHERE id = ?1",
+                params![account.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn set_email(&self, account: AccountId, email: Option<&str>) -> Result<()> {
+        self.with(|conn| {
+            if let Some(email) = email {
+                let used: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM account WHERE email = ?1 AND id != ?2)",
+                    params![email, account.0],
+                    |row| row.get(0),
+                )?;
+                if used {
+                    return Err(AccountError::EmailTaken.into());
+                }
+            }
+            conn.execute(
+                "UPDATE account SET email = ?1 WHERE id = ?2",
+                params![email, account.0],
+            )?;
+            Ok(())
         })
     }
 
@@ -383,6 +475,7 @@ fn map_account(row: &rusqlite::Row) -> rusqlite::Result<Account> {
         // fall back rather than fail a page load.
         handle: Handle::new(&handle).unwrap_or_else(|_| Handle::new("player").expect("valid")),
         display_name: row.get(2)?,
+        email: row.get(3)?,
     })
 }
 
@@ -422,7 +515,7 @@ fn read_identity(conn: &Connection, id: &PlatformId) -> Result<Option<Identity>>
 
 fn read_account(conn: &Connection, id: AccountId) -> Result<Option<Account>> {
     conn.query_row(
-        "SELECT id, handle, display_name FROM account WHERE id = ?1",
+        "SELECT id, handle, display_name, email FROM account WHERE id = ?1",
         params![id.0],
         map_account,
     )
@@ -438,6 +531,15 @@ mod tests {
     fn id(principal: u32) -> PlatformId {
         let code = format!("{:012}", friend_code_for(principal));
         PlatformId::new(Platform::Ctr, &code).unwrap()
+    }
+
+    /// Registers and links in one step, which is what most of these tests want.
+    fn account_with(db: &Db, handle: &str, name: &str, id: &PlatformId) -> Account {
+        let account = db
+            .register_account(&Handle::new(handle).unwrap(), name, "$argon2id$placeholder", None)
+            .unwrap();
+        db.link_identity(id, account.id).unwrap();
+        account
     }
 
     fn key(seed: u8) -> PublicKey {
@@ -501,8 +603,7 @@ mod tests {
         db.record_login(&ctr, &key(1), Some("Grisu"), true).unwrap();
         db.record_login(&other, &key(2), Some("G"), true).unwrap();
 
-        let handle = Handle::new("Grisu").unwrap();
-        let account = db.create_account(&handle, "Grisu the Builder", &ctr).unwrap();
+        let account = account_with(&db, "Grisu", "Grisu the Builder", &ctr);
         db.link_identity(&other, account.id).unwrap();
 
         let linked = db.identities_for(account.id).unwrap();
@@ -520,8 +621,9 @@ mod tests {
         let b = id(0x2222_2222);
         db.record_login(&a, &key(1), None, true).unwrap();
         db.record_login(&b, &key(2), None, true).unwrap();
-        db.create_account(&Handle::new("Grisu").unwrap(), "A", &a).unwrap();
-        let clash = db.create_account(&Handle::new("GRISU").unwrap(), "B", &b);
+        account_with(&db, "Grisu", "A", &a);
+        let clash = db.register_account(
+            &Handle::new("GRISU").unwrap(), "B", "$argon2id$placeholder", None);
         assert!(clash.is_err(), "a differently-cased handle must not be free");
         assert!(db.account_by_handle("grisu").is_ok_and(|o| o.is_some()));
     }
@@ -533,8 +635,8 @@ mod tests {
         let b = id(0x2222_2222);
         db.record_login(&a, &key(1), None, true).unwrap();
         db.record_login(&b, &key(2), None, true).unwrap();
-        let first = db.create_account(&Handle::new("First").unwrap(), "A", &a).unwrap();
-        let second = db.create_account(&Handle::new("Second").unwrap(), "B", &b).unwrap();
+        let first = account_with(&db, "First", "A", &a);
+        let second = account_with(&db, "Second", "B", &b);
 
         assert!(db.link_identity(&a, second.id).is_err());
         // Re-linking where it already is stays a no-op.
@@ -552,7 +654,7 @@ mod tests {
         let b = id(0x2222_2222);
         db.record_login(&a, &key(1), None, true).unwrap();
         db.record_login(&b, &key(2), None, true).unwrap();
-        let account = db.create_account(&Handle::new("Grisu").unwrap(), "A", &a).unwrap();
+        let account = account_with(&db, "Grisu", "A", &a);
         assert!(db.unlink_identity(&a, account.id).is_err());
 
         db.link_identity(&b, account.id).unwrap();
@@ -577,6 +679,95 @@ mod tests {
         assert_eq!(totals.identities, 1);
         assert_eq!(totals.direct_links, 3);
         assert_eq!(totals.relayed_links, 1);
+    }
+
+    /// Registration needs no console at all -- that is the whole point of the
+    /// new flow.
+    #[test]
+    fn an_account_can_be_registered_with_no_console() {
+        let db = Db::in_memory().unwrap();
+        let hash = crate::identity::password::hash("a good long password").unwrap();
+        let account = db
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash, None)
+            .unwrap();
+        assert!(db.identities_for(account.id).unwrap().is_empty());
+        assert_eq!(db.account(account.id).unwrap().unwrap().handle.as_str(), "Grisu");
+    }
+
+    #[test]
+    fn a_password_login_accepts_the_right_password_and_nothing_else() {
+        let db = Db::in_memory().unwrap();
+        let hash = crate::identity::password::hash("a good long password").unwrap();
+        db.register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash, None)
+            .unwrap();
+
+        assert!(db
+            .verify_password_login("Grisu", "a good long password")
+            .unwrap()
+            .is_some());
+        // The username is case-insensitive; the password is not.
+        assert!(db
+            .verify_password_login("GRISU", "a good long password")
+            .unwrap()
+            .is_some());
+        assert!(db.verify_password_login("Grisu", "wrong").unwrap().is_none());
+        assert!(db
+            .verify_password_login("nobody", "a good long password")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_password_can_be_changed_and_the_old_one_stops_working() {
+        let db = Db::in_memory().unwrap();
+        let first = crate::identity::password::hash("the first password").unwrap();
+        let account = db
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &first, None)
+            .unwrap();
+        let second = crate::identity::password::hash("the second password").unwrap();
+        db.set_password_hash(account.id, &second).unwrap();
+
+        assert!(db.verify_password_login("Grisu", "the first password").unwrap().is_none());
+        assert!(db.verify_password_login("Grisu", "the second password").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_email_is_optional_and_unique_when_present() {
+        let db = Db::in_memory().unwrap();
+        let hash = "$argon2id$placeholder";
+        // Any number of accounts may have none.
+        db.register_account(&Handle::new("NoMailA").unwrap(), "A", hash, None).unwrap();
+        db.register_account(&Handle::new("NoMailB").unwrap(), "B", hash, None).unwrap();
+
+        let account = db
+            .register_account(&Handle::new("Grisu").unwrap(), "G", hash, Some("a@b.com"))
+            .unwrap();
+        assert_eq!(account.email.as_deref(), Some("a@b.com"));
+
+        let clash = db.register_account(&Handle::new("Other").unwrap(), "O", hash, Some("a@b.com"));
+        assert!(clash.is_err(), "an address may be on only one account");
+
+        // It can be changed and removed.
+        db.set_email(account.id, Some("c@d.com")).unwrap();
+        assert_eq!(db.account(account.id).unwrap().unwrap().email.as_deref(), Some("c@d.com"));
+        db.set_email(account.id, None).unwrap();
+        assert_eq!(db.account(account.id).unwrap().unwrap().email, None);
+    }
+
+    /// Setting an address another account already holds must be refused, but
+    /// re-setting your own must not be.
+    #[test]
+    fn changing_an_email_respects_other_accounts() {
+        let db = Db::in_memory().unwrap();
+        let hash = "$argon2id$placeholder";
+        let a = db
+            .register_account(&Handle::new("Aaa").unwrap(), "A", hash, Some("a@b.com"))
+            .unwrap();
+        let b = db
+            .register_account(&Handle::new("Bbb").unwrap(), "B", hash, Some("c@d.com"))
+            .unwrap();
+        assert!(db.set_email(b.id, Some("a@b.com")).is_err());
+        assert!(db.set_email(a.id, Some("a@b.com")).is_ok(), "its own address");
     }
 
     #[test]

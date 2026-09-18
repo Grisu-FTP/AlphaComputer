@@ -1,17 +1,21 @@
-//! The bridge from a console to the website.
+//! The bridge from a console to the website: link codes and browser sessions.
 //!
-//! **There are no passwords, because the console is the credential.** A player
+//! **A link code proves possession of a console, not of an account.** A player
 //! asks their 3DS for a code, the console shows eight characters, and typing
-//! those into the website proves they hold a console that already passed the
-//! Ed25519 challenge. That is strictly stronger than a password they would have
-//! typed on a touchscreen keyboard, and it is the same act whether they are
-//! creating an account or linking a second console to one they have.
+//! those in proves they hold a console that already passed the Ed25519
+//! challenge. That is what links a console to an account, and -- once linked --
+//! what lets them sign in from the console without a password.
+//!
+//! Accounts themselves are registered with a username and a password; see
+//! [`crate::identity::password`]. The two paths meet here, in [`Viewer`]: a
+//! browser session may know an account, a console, or both.
 
 use anyhow::{Context, Result};
 use rand::Rng;
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::{now_unix, Db};
+use crate::identity::account::AccountId;
 use crate::identity::platform_id::{Platform, PlatformId};
 
 /// The same unambiguous alphabet the join codes use. A player reads this off a
@@ -116,14 +120,51 @@ pub fn redeem(db: &Db, code: &str) -> Result<PlatformId> {
     })
 }
 
-/// Starts a browser session for a console that has just redeemed a code.
-pub fn open_web_session(db: &Db, identity: &PlatformId) -> Result<String> {
+/// Who a browser cookie belongs to. Either half may be absent: a password login
+/// knows an account and no console, a console that has not been linked yet
+/// knows a console and no account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Viewer {
+    pub account: Option<AccountId>,
+    pub console: Option<PlatformId>,
+}
+
+impl Viewer {
+    pub fn is_signed_in(&self) -> bool {
+        self.account.is_some() || self.console.is_some()
+    }
+}
+
+fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Starts a browser session for an account that has just signed in with a
+/// password, or just registered. No console is attached.
+pub fn open_account_session(db: &Db, account: AccountId) -> Result<String> {
     let now = now_unix();
-    let token: String = {
-        let mut bytes = [0u8; 32];
-        rand::thread_rng().fill(&mut bytes);
-        hex::encode(bytes)
-    };
+    let token = new_token();
+    db.raw(|conn| {
+        conn.execute(
+            "INSERT INTO web_session (token, account_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![token, account.0, now, now + SESSION_TTL_SECONDS],
+        )?;
+        Ok(())
+    })?;
+    Ok(token)
+}
+
+/// Starts a browser session for a console that has just redeemed a link code.
+///
+/// **If that console is already linked, this is also an account session** --
+/// which is the whole convenience of the link code after the first use: a
+/// player can sign in from their 3DS without typing a password into a browser.
+pub fn open_console_session(db: &Db, identity: &PlatformId) -> Result<String> {
+    let now = now_unix();
+    let token = new_token();
     db.raw(|conn| {
         let account: Option<i64> = conn.query_row(
             "SELECT account_id FROM identity WHERE platform = ?1 AND platform_id = ?2",
@@ -147,27 +188,44 @@ pub fn open_web_session(db: &Db, identity: &PlatformId) -> Result<String> {
     Ok(token)
 }
 
-/// Who a browser cookie belongs to. The account is re-read rather than taken
-/// from the session row, so linking a console updates an open browser session
+/// Resolves a cookie.
+///
+/// **The account is re-read from the console's current row rather than taken
+/// from the session**, so linking a console updates an open browser session
 /// without a re-login.
-pub fn whoami(db: &Db, token: &str) -> Result<Option<PlatformId>> {
+pub fn whoami(db: &Db, token: &str) -> Result<Option<Viewer>> {
     let now = now_unix();
     db.raw(|conn| {
-        let row: Option<(String, String)> = conn
+        let row: Option<(Option<i64>, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT platform, platform_id FROM web_session
+                "SELECT account_id, platform, platform_id FROM web_session
                  WHERE token = ?1 AND expires_at >= ?2",
                 params![token, now],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((platform, id)) = row else {
+        let Some((account, platform, id)) = row else {
             return Ok(None);
         };
-        let Some(platform) = Platform::from_tag(&platform) else {
-            return Ok(None);
+
+        let console = match (platform.as_deref().and_then(Platform::from_tag), id) {
+            (Some(platform), Some(id)) => Some(PlatformId::new(platform, &id)?),
+            _ => None,
         };
-        Ok(Some(PlatformId::new(platform, &id)?))
+        // Prefer the console's live account over the one frozen in the session.
+        let account = match &console {
+            Some(console) => conn
+                .query_row(
+                    "SELECT account_id FROM identity WHERE platform = ?1 AND platform_id = ?2",
+                    params![console.platform().tag(), console.id()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten()
+                .or(account),
+            None => account,
+        };
+        Ok(Some(Viewer { account: account.map(AccountId), console }))
     })
 }
 
@@ -261,19 +319,54 @@ mod tests {
     }
 
     #[test]
-    fn a_web_session_identifies_its_console_and_can_be_ended() {
+    fn a_console_session_identifies_its_console_and_can_be_ended() {
         let (db, id) = setup();
-        let token = open_web_session(&db, &id).unwrap();
-        assert_eq!(whoami(&db, &token).unwrap(), Some(id));
+        let token = open_console_session(&db, &id).unwrap();
+        let viewer = whoami(&db, &token).unwrap().unwrap();
+        assert_eq!(viewer.console, Some(id));
+        assert_eq!(viewer.account, None, "an unlinked console has no account");
+        assert!(viewer.is_signed_in());
         assert_eq!(whoami(&db, "not-a-token").unwrap(), None);
         end_web_session(&db, &token).unwrap();
         assert_eq!(whoami(&db, &token).unwrap(), None);
     }
 
+    /// A password login knows an account and no console.
+    #[test]
+    fn an_account_session_has_no_console() {
+        use crate::identity::account::Handle;
+        let (db, _) = setup();
+        let account = db
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", "$fake$hash", None)
+            .unwrap();
+        let token = open_account_session(&db, account.id).unwrap();
+        let viewer = whoami(&db, &token).unwrap().unwrap();
+        assert_eq!(viewer.account, Some(account.id));
+        assert_eq!(viewer.console, None);
+    }
+
+    /// Linking a console must upgrade a session that is already open.
+    #[test]
+    fn linking_upgrades_an_open_console_session() {
+        use crate::identity::account::Handle;
+        let (db, id) = setup();
+        let token = open_console_session(&db, &id).unwrap();
+        assert_eq!(whoami(&db, &token).unwrap().unwrap().account, None);
+
+        let account = db
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", "$fake$hash", None)
+            .unwrap();
+        db.link_identity(&id, account.id).unwrap();
+
+        let viewer = whoami(&db, &token).unwrap().unwrap();
+        assert_eq!(viewer.account, Some(account.id), "no re-login needed");
+        assert_eq!(viewer.console, Some(id));
+    }
+
     #[test]
     fn an_expired_web_session_stops_working() {
         let (db, id) = setup();
-        let token = open_web_session(&db, &id).unwrap();
+        let token = open_console_session(&db, &id).unwrap();
         db.raw(|conn| {
             conn.execute(
                 "UPDATE web_session SET expires_at = ?1",
