@@ -64,6 +64,18 @@ S -> C  0x29 RelayAllocated  u64 id, addr relay, [16] token
 `PunchNow` goes to **both** consoles from one `JoinRequest`, with the same
 `punch_token`. See [nat-traversal.md](nat-traversal.md).
 
+**`locked` means unlisted, not sealed.** A locked session is kept out of
+`browse`, and the only way into it is its six-character code -- `may_join` takes
+`by_code` and refuses a locked session named by an id, which could only have come
+from the browser it is not in. That is how a console hosts a world without
+strangers walking into it, and it is what 3DAlpha hosts with by default.
+
+**What two consoles say to each other is not here.** Once they are introduced
+the server is out of the path, and the probes they fire are theirs: 3DAlpha's
+are four bytes of `ACPK`, the shared `punch_token`, and a byte saying whether
+this is the opening probe or the answer. This server neither sends nor parses
+one. See `core/net/ac_link.hpp` in that repository.
+
 Join codes are six characters from `ABCDEFGHJKLMNPQRSTVWXYZ23456789` — no `O`/`0`,
 `I`/`1` or `U`, which reads as `V` in the game's font. Lookup is case-insensitive
 and ignores separators, because a person types it.
@@ -73,8 +85,21 @@ and ignores separators, because a person types it.
 ```
 C -> S  0x2A RequestLinkCode [16] token
 S -> C  0x2B LinkCode        string code, u16 expires_in_s
+C -> S  0x2C Unlink          [16] token
+S -> C  0x2D Unlinked        string display_name
 S -> C  0xFF Error           string reason
 ```
+
+`Unlink` takes this console off whatever account it is on. **The token is the
+whole authorisation**: it was issued against an Ed25519 signature, so it proves
+possession of this console, and a console can only ever unlink itself.
+`display_name` is what the console is called afterwards -- the friend-list name
+it came in under -- because `resolve_display_name` is the server's rule and not
+something the console should be reconstructing. A console that is not linked is
+told so with an `Error` rather than given a silent success: the button that sent
+this says "Unlink", and a player is entitled to know it did nothing.
+
+Protocol 2 added both.
 
 ## Types
 

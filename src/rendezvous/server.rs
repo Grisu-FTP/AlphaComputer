@@ -13,7 +13,7 @@ use rand::RngCore;
 
 use crate::db::{Db, StatColumn};
 use crate::directory::{Directory, DirectoryError};
-use crate::identity::account::resolve_display_name;
+use crate::identity::account::{resolve_display_name, Identity};
 use crate::identity::auth::{AuthError, Challenge, Outcome, PublicKey};
 use crate::identity::platform_id::PlatformId;
 use crate::relay::Relay;
@@ -133,6 +133,7 @@ impl Rendezvous {
                 self.on_punch_result(from, &token, session_id, connected, now)
             }
             ClientMsg::RequestLinkCode { token } => self.on_link_code(from, &token, now),
+            ClientMsg::Unlink { token } => self.on_unlink(from, &token, now),
         }
     }
 
@@ -385,7 +386,12 @@ impl Rendezvous {
         let Some(target) = target else {
             return Self::error(from, DirectoryError::NoSuchSession.to_string());
         };
-        let session = match self.directory.may_join(target, &joiner) {
+        // **A code is what a locked session is joined with.** Locked means
+        // unlisted, not sealed: it is kept out of the browser so that a world
+        // is not walked into by strangers, and the six characters the host
+        // reads out are the invitation. A join that named the session by id
+        // could only have got that id from the browser, so it is refused.
+        let session = match self.directory.may_join(target, &joiner, join_code.is_some()) {
             Ok(session) => session.clone(),
             Err(e) => return Self::error(from, e.to_string()),
         };
@@ -535,6 +541,52 @@ impl Rendezvous {
             });
         }
         out
+    }
+
+    /// **Leaving an account, from the console that is on it.** The token proves
+    /// possession of this console -- it was issued against an Ed25519 signature
+    /// -- and a console may only ever unlink itself, so there is nothing else
+    /// to authorise. A console that is not linked is told so rather than being
+    /// given a silent success, because the button that sent this says "Unlink"
+    /// and the player is entitled to know it did nothing.
+    fn on_unlink(
+        &mut self,
+        from: SocketAddr,
+        token: &[u8; TOKEN_LEN],
+        now: Instant,
+    ) -> Vec<Outgoing> {
+        let identity = match self.touch(from, token, now) {
+            Ok(id) => id,
+            Err(out) => return out,
+        };
+        let record = match self.db.identity(&identity) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Self::error(from, "this console has no identity here"),
+            Err(e) => {
+                tracing::error!(error = %e, "reading an identity to unlink");
+                return Self::error(from, "could not unlink this console");
+            }
+        };
+        let Some(account) = record.account else {
+            return Self::error(from, "this console is not linked to an account");
+        };
+        if let Err(e) = self.db.unlink_identity(&identity, account) {
+            tracing::error!(error = %e, "unlinking a console");
+            return Self::error(from, "could not unlink this console");
+        }
+
+        // The name reverts to the friend-list one, and every screen showing
+        // this console has to be told at once -- including the peer record this
+        // server introduces it under. `resolve_display_name` is asked rather
+        // than guessed at: what an unlinked console is called is the server's
+        // rule, and there is more to it than dropping the handle.
+        let unlinked = Identity { account: None, ..record };
+        let display = resolve_display_name(&unlinked, None).label();
+        if let Some(peer) = self.peers.get_mut(token) {
+            peer.display_name = display.clone();
+        }
+        tracing::info!(identity = %identity, "console unlinked from its account");
+        vec![Outgoing { to: from, msg: ServerMsg::Unlinked { display_name: display } }]
     }
 
     fn on_link_code(

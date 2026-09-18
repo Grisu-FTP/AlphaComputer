@@ -412,3 +412,61 @@ fn linking_an_account_changes_the_name_the_server_reports() {
     assert!(!first_claim);
     assert_eq!(after, "Grisu the Builder");
 }
+
+/// **The console's own way off an account**, which before protocol 2 did not
+/// exist: the only unlink was the one on the website, and a player holding a
+/// 3DS does not necessarily have a browser to hand.
+///
+/// The token is the whole authorisation. It was issued against an Ed25519
+/// signature, so it proves possession of this console -- and a console can only
+/// ever unlink itself, which is why there is nothing else to check.
+#[test]
+fn a_console_can_leave_its_account_from_the_console() {
+    use alphacomputer::identity::account::Handle;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+    let account = db
+        .register_account(
+            &Handle::new("Grisu").unwrap(),
+            "Grisu the Builder",
+            &alphacomputer::identity::password::hash("a good long password").unwrap(),
+            Some("grisu@example.com"),
+        )
+        .unwrap();
+    db.link_identity(&console.identity, account.id).unwrap();
+
+    let (_, linked) = console.log_in(&mut server, now);
+    assert_eq!(linked, "Grisu the Builder");
+
+    let unlink = ClientMsg::Unlink { token: console.token }.encode().unwrap();
+    let out = server.handle(console.addr, &unlink, now);
+    match &out[0].msg {
+        // The name the console is told is the one it now has, which is the
+        // friend-list name it came in under -- not a blank the console has to
+        // invent something for.
+        ServerMsg::Unlinked { display_name } => {
+            assert!(display_name.starts_with("Grisu#"), "{display_name}");
+        }
+        other => panic!("expected Unlinked, got {other:?}"),
+    }
+    assert!(db.identities_for(account.id).unwrap().is_empty());
+
+    // The account survives its last console leaving, and a fresh login is back
+    // under the friend-list name.
+    assert!(db.account(account.id).unwrap().is_some());
+    let (_, after) = console.log_in(&mut server, now);
+    assert!(after.starts_with("Grisu#"), "{after}");
+
+    // A second unlink says so rather than quietly succeeding: the button that
+    // sent it says "Unlink", and a player is entitled to know it did nothing.
+    let again = ClientMsg::Unlink { token: console.token }.encode().unwrap();
+    match &server.handle(console.addr, &again, now)[0].msg {
+        ServerMsg::Error { reason } => assert!(reason.contains("not linked"), "{reason}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}

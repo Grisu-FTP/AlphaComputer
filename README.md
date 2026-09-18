@@ -59,6 +59,9 @@ than papered over.
    characters.
 3. Type them into **Settings → Link a console**.
 
+On the console that is **Options → Profile**, which also has the server address
+and the button that takes the console back off the account again.
+
 That console now plays under your account's name, as does every other one you
 link. The code lasts ten minutes and works once.
 
@@ -108,7 +111,7 @@ src/db.rs       SQLite, one file
 
 ## State
 
-**129 tests pass. Nothing has run against a real console.** Every claim here about
+**131 tests pass. Nothing has run against a real console.** Every claim here about
 the 3DS side is read off devkitPro headers on the development machine and cited
 where it is made; the client half of this protocol does not exist yet.
 

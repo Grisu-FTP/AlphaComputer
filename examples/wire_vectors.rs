@@ -1,0 +1,216 @@
+//! Emits the C++ header that 3DAlpha's wire tests read.
+//!
+//! **Two implementations of one protocol are only compatible if something
+//! checks.** The console's encoder and decoder are written in C++ against
+//! docs/protocol.md; a round-trip test on either side proves only that it
+//! agrees with itself. So this prints the canonical encoding of every message,
+//! produced by the encoder the server actually runs, and the console's test
+//! suite asserts byte equality against it.
+//!
+//!     cargo run --example wire_vectors > ../3DAlpha/tests/ac_wire_vectors.hpp
+//!
+//! Re-run it whenever `wire::PROTOCOL` moves.
+
+use std::net::SocketAddr;
+
+use alphacomputer::wire::msg::{
+    Candidate, CandidateKind, ClientMsg, ServerMsg, SessionInfo, TOKEN_LEN,
+};
+use alphacomputer::wire::PROTOCOL;
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+fn bytes(name: &str, encoded: &[u8]) {
+    println!("inline constexpr mc::u8 {name}[] = {{");
+    for chunk in encoded.chunks(12) {
+        let row: Vec<String> = chunk.iter().map(|b| format!("0x{b:02x}")).collect();
+        println!("    {},", row.join(", "));
+    }
+    println!("}};");
+}
+
+fn main() {
+    println!("#pragma once");
+    println!();
+    println!("// AlphaComputer's own encoding of every ACMP message, as bytes.");
+    println!("//");
+    println!("// **Generated, not written.** `cargo run --example wire_vectors` in the");
+    println!("// AlphaComputer repository prints this file; it is the server's encoder");
+    println!("// talking, so core/net/ac_wire.cpp is checked against the other");
+    println!("// implementation of the protocol rather than against itself. Regenerate it");
+    println!("// whenever the protocol version moves.");
+    println!("//");
+    println!("// Protocol {PROTOCOL}.");
+    println!();
+    println!("#include \"core/util/types.hpp\"");
+    println!();
+    println!("namespace mc::test {{");
+    println!();
+    println!("inline constexpr mc::u16 kAcVectorProtocol = {PROTOCOL};");
+    println!();
+
+    let token = [0x11u8; TOKEN_LEN];
+
+    let client: Vec<(&str, ClientMsg)> = vec![
+        (
+            "kAcHello",
+            ClientMsg::Hello {
+                protocol: PROTOCOL,
+                identity: "3ds:000123456789".into(),
+                public_key: [0x2a; 32],
+            },
+        ),
+        (
+            "kAcAuthNamed",
+            ClientMsg::Auth { signature: [0x5c; 64], platform_name: Some("Grisu".into()) },
+        ),
+        (
+            "kAcAuthAnonymous",
+            ClientMsg::Auth { signature: [0x5c; 64], platform_name: None },
+        ),
+        ("kAcKeepalive", ClientMsg::Keepalive { token }),
+        (
+            "kAcHostSession",
+            ClientMsg::HostSession {
+                token,
+                world_name: "New World".into(),
+                game: "3ds".into(),
+                max_players: 4,
+                locked: true,
+                local_addr: Some(addr("192.168.1.50:7717")),
+            },
+        ),
+        ("kAcCloseSession", ClientMsg::CloseSession { token }),
+        ("kAcListSessions", ClientMsg::ListSessions { token, game: Some("3ds".into()) }),
+        (
+            "kAcJoinByCode",
+            ClientMsg::JoinRequest {
+                token,
+                join_code: Some("PIGLIN".into()),
+                session_id: 0,
+                local_addr: Some(addr("192.168.1.50:7717")),
+            },
+        ),
+        (
+            "kAcJoinById",
+            ClientMsg::JoinRequest {
+                token,
+                join_code: None,
+                session_id: 0x0102_0304_0506_0708,
+                local_addr: None,
+            },
+        ),
+        (
+            "kAcPunchResult",
+            ClientMsg::PunchResult { token, session_id: 42, connected: true },
+        ),
+        ("kAcRequestLinkCode", ClientMsg::RequestLinkCode { token }),
+        ("kAcUnlink", ClientMsg::Unlink { token }),
+    ];
+
+    println!("// What the console sends. The C++ encoder must produce these exactly.");
+    for (name, msg) in &client {
+        bytes(name, &msg.encode().unwrap());
+    }
+    println!();
+
+    let server: Vec<(&str, ServerMsg)> = vec![
+        (
+            "kAcChallenge",
+            ServerMsg::Challenge { nonce: [0x7e; 32], reflexive: addr("203.0.113.7:51000") },
+        ),
+        (
+            "kAcAuthOkLinked",
+            ServerMsg::AuthOk {
+                token,
+                display_name: "Grisu the Builder".into(),
+                account_handle: Some("Grisu".into()),
+                first_claim: false,
+                key_fingerprint: "abcd-ef01-2345-6789".into(),
+            },
+        ),
+        (
+            "kAcAuthOkUnlinked",
+            ServerMsg::AuthOk {
+                token,
+                display_name: "Steve#A1B2".into(),
+                account_handle: None,
+                first_claim: true,
+                key_fingerprint: "0f1e-2d3c-4b5a-6978".into(),
+            },
+        ),
+        (
+            "kAcAuthFail",
+            ServerMsg::AuthFail { reason: "already bound to a different key".into() },
+        ),
+        ("kAcKeepaliveAck", ServerMsg::KeepaliveAck { reflexive: addr("[2001:db8::5]:9000") }),
+        (
+            "kAcSessionOpened",
+            ServerMsg::SessionOpened { session_id: 9, join_code: "PIGLIN".into() },
+        ),
+        (
+            "kAcSessionList",
+            ServerMsg::SessionList {
+                sessions: vec![
+                    SessionInfo {
+                        id: 1,
+                        join_code: "ABC234".into(),
+                        host_name: "Grisu".into(),
+                        world_name: "New World".into(),
+                        game: "3ds".into(),
+                        players: 2,
+                        max_players: 4,
+                        locked: false,
+                    },
+                    SessionInfo {
+                        id: 2,
+                        join_code: "XYZ789".into(),
+                        host_name: "Steve#A1B2".into(),
+                        world_name: "Caves".into(),
+                        game: "3ds".into(),
+                        players: 1,
+                        max_players: 4,
+                        locked: false,
+                    },
+                ],
+            },
+        ),
+        (
+            "kAcPunchNow",
+            ServerMsg::PunchNow {
+                session_id: 9,
+                peer_name: "Steve#A1B2".into(),
+                candidates: vec![
+                    Candidate { addr: addr("192.168.1.9:7717"), kind: CandidateKind::Local },
+                    Candidate {
+                        addr: addr("203.0.113.9:40000"),
+                        kind: CandidateKind::Reflexive,
+                    },
+                ],
+                punch_token: [0x33; TOKEN_LEN],
+                window_ms: 3000,
+            },
+        ),
+        (
+            "kAcRelayAllocated",
+            ServerMsg::RelayAllocated {
+                session_id: 9,
+                relay: addr("203.0.113.1:7718"),
+                token: [0x44; TOKEN_LEN],
+            },
+        ),
+        ("kAcLinkCode", ServerMsg::LinkCode { code: "K7P2M4QX".into(), expires_in_s: 600 }),
+        ("kAcUnlinked", ServerMsg::Unlinked { display_name: "Steve#A1B2".into() }),
+        ("kAcError", ServerMsg::Error { reason: "no such session".into() }),
+    ];
+
+    println!("// What the server sends. The C++ decoder must read these back.");
+    for (name, msg) in &server {
+        bytes(name, &msg.encode().unwrap());
+    }
+
+    println!();
+    println!("}}  // namespace mc::test");
+}

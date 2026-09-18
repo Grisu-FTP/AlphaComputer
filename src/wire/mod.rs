@@ -20,7 +20,10 @@ pub use msg::{ClientMsg, ServerMsg, MsgId};
 /// Bumped when any message changes shape. A console and a server that disagree
 /// refuse each other at `Hello` rather than misreading each other's bytes --
 /// the same rule `link::kProtocol` follows on the console side.
-pub const PROTOCOL: u16 = 1;
+///
+/// 2 added `Unlink`/`Unlinked`, so that a console can leave an account from the
+/// console that is on it rather than only from the website.
+pub const PROTOCOL: u16 = 2;
 
 /// Every datagram starts with this, so a stray packet on the port is dropped
 /// without being parsed. Four bytes: "ACMP".

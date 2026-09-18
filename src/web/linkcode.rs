@@ -41,11 +41,40 @@ pub enum LinkError {
     AlreadyUsed,
 }
 
-/// Issues a code for an authenticated console. Any previous unused code for the
-/// same console is dropped, so only the most recent one shown on screen works.
+/// Below this much life left, a repeat gets a fresh code rather than the old
+/// one. A player who comes back to the screen nine minutes later should not be
+/// handed something that dies while they are typing it.
+const REUSE_FLOOR_SECONDS: i64 = 60;
+
+/// Issues a code for an authenticated console, or hands back the one it already
+/// has.
+///
+/// **A repeated request is the same code, not a new one.** `RequestLinkCode`
+/// arrives over UDP and the console resends it every 900 ms until an answer
+/// lands, so an answer that was merely slow would otherwise retire the code
+/// already on the screen and leave the player typing one this table no longer
+/// holds. Retransmitting is the console being correct; treating the repeat as a
+/// second request was this function being wrong.
 pub fn issue(db: &Db, identity: &PlatformId) -> Result<(String, i64)> {
     let now = now_unix();
     db.raw(|conn| {
+        let live: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT code, expires_at FROM link_code
+                 WHERE platform = ?1 AND platform_id = ?2
+                   AND used_at IS NULL AND expires_at >= ?3
+                 ORDER BY expires_at DESC LIMIT 1",
+                params![
+                    identity.platform().tag(),
+                    identity.id(),
+                    now + REUSE_FLOOR_SECONDS
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((code, expires_at)) = live {
+            return Ok((code, expires_at - now));
+        }
         conn.execute(
             "DELETE FROM link_code WHERE platform = ?1 AND platform_id = ?2 AND used_at IS NULL",
             params![identity.platform().tag(), identity.id()],
@@ -285,14 +314,40 @@ mod tests {
         );
     }
 
+    /// **The console resends `RequestLinkCode` until it is answered**, every
+    /// 900 ms, because that is what an unacknowledged UDP request must do. Each
+    /// repeat used to mint a new code and delete the previous one, so the code
+    /// on the 3DS screen came from the first answer while the table held the
+    /// one made by the second -- and every code a player typed was refused.
     #[test]
-    fn issuing_a_new_code_retires_the_old_one() {
+    fn a_repeated_request_returns_the_code_already_on_the_screen() {
         let (db, id) = setup();
-        let (first, _) = issue(&db, &id).unwrap();
-        let (second, _) = issue(&db, &id).unwrap();
-        assert_ne!(first, second);
-        assert!(redeem(&db, &first).is_err(), "the retired code must not work");
-        assert!(redeem(&db, &second).is_ok());
+        let (shown, ttl) = issue(&db, &id).unwrap();
+        let (again, ttl_again) = issue(&db, &id).unwrap();
+        assert_eq!(shown, again, "a retransmit must not retire the shown code");
+        assert!(ttl_again <= ttl, "the reissued life counts down, it does not reset");
+        assert_eq!(redeem(&db, &shown).unwrap(), id);
+    }
+
+    /// Reuse stops short of handing back something about to die, so coming back
+    /// to the screen late gets a code with time to type it.
+    #[test]
+    fn a_nearly_expired_code_is_replaced_rather_than_reused() {
+        let (db, id) = setup();
+        let (old, _) = issue(&db, &id).unwrap();
+        db.raw(|conn| {
+            conn.execute(
+                "UPDATE link_code SET expires_at = ?1",
+                params![now_unix() + REUSE_FLOOR_SECONDS - 1],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let (fresh, ttl) = issue(&db, &id).unwrap();
+        assert_ne!(old, fresh);
+        assert_eq!(ttl, TTL_SECONDS);
+        assert!(redeem(&db, &old).is_err(), "the replaced code must not work");
+        assert_eq!(redeem(&db, &fresh).unwrap(), id);
     }
 
     #[test]

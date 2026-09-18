@@ -35,6 +35,8 @@ pub enum MsgId {
     RelayAllocated = 0x29,
     RequestLinkCode = 0x2A,
     LinkCode = 0x2B,
+    Unlink = 0x2C,
+    Unlinked = 0x2D,
     Error = 0xFF,
 }
 
@@ -60,6 +62,8 @@ impl MsgId {
             0x29 => RelayAllocated,
             0x2A => RequestLinkCode,
             0x2B => LinkCode,
+            0x2C => Unlink,
+            0x2D => Unlinked,
             0xFF => Error,
             other => return Err(WireError::UnknownMessage(other)),
         })
@@ -167,6 +171,13 @@ pub enum ClientMsg {
     RequestLinkCode {
         token: [u8; TOKEN_LEN],
     },
+    /// **Leave the account this console is linked to.** The console already
+    /// passed the Ed25519 challenge, so the token is the whole authorisation:
+    /// it proves possession of the console whose binding is being removed, and
+    /// a console can only ever remove its own.
+    Unlink {
+        token: [u8; TOKEN_LEN],
+    },
 }
 
 impl ClientMsg {
@@ -225,6 +236,11 @@ impl ClientMsg {
                 w.bytes(token);
                 w
             }
+            ClientMsg::Unlink { token } => {
+                let mut w = Writer::open(MsgId::Unlink as u8);
+                w.bytes(token);
+                w
+            }
         };
         std::mem::take(&mut w).finish()
     }
@@ -276,6 +292,7 @@ impl ClientMsg {
                 connected: r.bool()?,
             },
             MsgId::RequestLinkCode => ClientMsg::RequestLinkCode { token: r.array()? },
+            MsgId::Unlink => ClientMsg::Unlink { token: r.array()? },
             other => return Err(WireError::UnknownMessage(other as u8)),
         };
         r.finish()?;
@@ -333,6 +350,13 @@ pub enum ServerMsg {
     LinkCode {
         code: String,
         expires_in_s: u16,
+    },
+    /// The binding is gone. `display_name` is what this console is called now,
+    /// which is the friend-list name it came in under -- the console shows it
+    /// rather than guessing, because `resolve_display_name` is the server's
+    /// rule and not the console's.
+    Unlinked {
+        display_name: String,
     },
     Error {
         reason: String,
@@ -408,6 +432,11 @@ impl ServerMsg {
                 w.string(code, LINK_CODE_LEN).u16(*expires_in_s);
                 w
             }
+            ServerMsg::Unlinked { display_name } => {
+                let mut w = Writer::open(MsgId::Unlinked as u8);
+                w.string(display_name, MAX_NAME);
+                w
+            }
             ServerMsg::Error { reason } => {
                 let mut w = Writer::open(MsgId::Error as u8);
                 w.string(reason, MAX_REASON);
@@ -468,6 +497,7 @@ impl ServerMsg {
                 code: r.string(LINK_CODE_LEN)?,
                 expires_in_s: r.u16()?,
             },
+            MsgId::Unlinked => ServerMsg::Unlinked { display_name: r.string(MAX_NAME)? },
             MsgId::Error => ServerMsg::Error { reason: r.string(MAX_REASON)? },
             other => return Err(WireError::UnknownMessage(other as u8)),
         };
@@ -514,6 +544,7 @@ mod tests {
             },
             ClientMsg::PunchResult { token: [6; TOKEN_LEN], session_id: 42, connected: false },
             ClientMsg::RequestLinkCode { token: [8; TOKEN_LEN] },
+            ClientMsg::Unlink { token: [9; TOKEN_LEN] },
         ];
         for case in cases {
             let bytes = case.encode().unwrap();
@@ -563,6 +594,7 @@ mod tests {
                 token: [6; TOKEN_LEN],
             },
             ServerMsg::LinkCode { code: "K7P2M4QX".into(), expires_in_s: 600 },
+            ServerMsg::Unlinked { display_name: "Steve#A1B2".into() },
             ServerMsg::Error { reason: "no such session".into() },
         ];
         for case in cases {

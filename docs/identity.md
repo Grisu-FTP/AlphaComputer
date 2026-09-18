@@ -171,7 +171,12 @@ already open**, with no re-login — tested.
   it is always two deliberate steps.
 - At most 8 consoles per account.
 - Unlinking is allowed down to zero: an account is reached with a password, so
-  unlike the old console-only design it cannot strand itself.
+  unlike the old console-only design it cannot strand itself. There was a
+  `can_unlink` that refused the last console, left over from that older design;
+  it is gone, because it meant the Unlink button on somebody's only console
+  could never work, which is the case it exists for.
+- **A console can unlink itself**, over the wire, with `ClientMsg::Unlink`. The
+  token is the authorisation and a console may only ever unlink itself.
 - Only a console the account actually holds may be unlinked — checked against the
   database, not taken from the form's hidden field.
 

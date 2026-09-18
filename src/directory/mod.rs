@@ -30,7 +30,7 @@ pub enum DirectoryError {
     NoSuchSession,
     #[error("that session is full")]
     Full,
-    #[error("that session is locked to invited players")]
+    #[error("that session is not listed; ask the host for its join code")]
     Locked,
     #[error("you are already hosting a session")]
     AlreadyHosting,
@@ -202,12 +202,23 @@ impl Directory {
 
     /// The checks a join must pass before two consoles are introduced to each
     /// other. Separated from the punch so it can be tested without a socket.
-    pub fn may_join(&self, id: u64, joiner: &PlatformId) -> Result<&Session, DirectoryError> {
+    ///
+    /// `by_code` says the joiner named the session by its six characters rather
+    /// than by an id off the browser. **That is the whole difference a locked
+    /// session makes**: it is kept out of the list so that a world is not
+    /// walked into by strangers, and the code the host reads out is what gets
+    /// somebody in.
+    pub fn may_join(
+        &self,
+        id: u64,
+        joiner: &PlatformId,
+        by_code: bool,
+    ) -> Result<&Session, DirectoryError> {
         let session = self.sessions.get(&id).ok_or(DirectoryError::NoSuchSession)?;
         if session.host == *joiner {
             return Err(DirectoryError::SelfJoin);
         }
-        if session.locked {
+        if session.locked && !by_code {
             return Err(DirectoryError::Locked);
         }
         if session.is_full() {
@@ -371,16 +382,50 @@ mod tests {
         let guest = id(0x2222_2222);
         let sid = open(&mut dir, host.clone(), now);
 
-        assert_eq!(dir.may_join(sid, &host).unwrap_err(), DirectoryError::SelfJoin);
-        assert_eq!(dir.may_join(999, &guest).unwrap_err(), DirectoryError::NoSuchSession);
-        assert!(dir.may_join(sid, &guest).is_ok());
+        assert_eq!(dir.may_join(sid, &host, false).unwrap_err(), DirectoryError::SelfJoin);
+        assert_eq!(
+            dir.may_join(999, &guest, false).unwrap_err(),
+            DirectoryError::NoSuchSession
+        );
+        assert!(dir.may_join(sid, &guest, false).is_ok());
 
         // Fill it: max 4, host takes one, so three guests.
         for i in 0..3 {
             dir.add_player(sid, id(0x3000_0000 + i)).unwrap();
         }
-        assert_eq!(dir.may_join(sid, &guest).unwrap_err(), DirectoryError::Full);
+        assert_eq!(dir.may_join(sid, &guest, false).unwrap_err(), DirectoryError::Full);
         assert_eq!(dir.add_player(sid, guest), Err(DirectoryError::Full));
+    }
+
+    /// **Locked means unlisted, not sealed.** It is how a console hosts a world
+    /// without strangers walking into it: the session never appears in the
+    /// browser, and the six characters the host reads out are what gets
+    /// somebody in. A join that names it by id could only have got that id from
+    /// the browser it is not in, so it is refused.
+    #[test]
+    fn a_locked_session_is_joined_with_its_code_and_not_from_the_list() {
+        let now = Instant::now();
+        let mut dir = Directory::new(16);
+        let host = id(0x1111_1111);
+        let guest = id(0x2222_2222);
+        let session = dir
+            .open(
+                host.clone(), "H".into(), "W".into(), "3ds".into(), 4, true,
+                addr("203.0.113.1:40000"), None, now,
+            )
+            .unwrap()
+            .clone();
+
+        assert_eq!(
+            dir.may_join(session.id, &guest, false).unwrap_err(),
+            DirectoryError::Locked
+        );
+        assert!(dir.may_join(session.id, &guest, true).is_ok());
+        assert_eq!(dir.by_code(&session.join_code).unwrap().id, session.id);
+        assert!(
+            !dir.browsable(None, &guest).iter().any(|s| s.id == session.id),
+            "a locked session stays out of the browser"
+        );
     }
 
     #[test]

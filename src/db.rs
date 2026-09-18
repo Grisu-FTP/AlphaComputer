@@ -441,7 +441,6 @@ impl Db {
 
     pub fn unlink_identity(&self, id: &PlatformId, account: AccountId) -> Result<()> {
         self.with(|conn| {
-            crate::identity::account::can_unlink(count_linked(conn, account)?)?;
             conn.execute(
                 "UPDATE identity SET account_id = NULL
                  WHERE platform = ?1 AND platform_id = ?2 AND account_id = ?3",
@@ -775,23 +774,30 @@ mod tests {
         // Re-linking where it already is stays a no-op.
         assert!(db.link_identity(&a, first.id).is_ok());
 
-        // Unlink then link is the supported route, and the last one is refused.
-        assert!(db.unlink_identity(&a, first.id).is_err(), "it is the only console");
+        // Unlink then link is the supported route.
+        db.unlink_identity(&a, first.id).unwrap();
         db.link_identity(&b, first.id).unwrap_err();
     }
 
+    /// **An account may unlink down to zero consoles.** It used to keep the
+    /// last one, from a design in which a console was the only way in; an
+    /// account is reached with a username and a password now, so the rule only
+    /// meant that the Unlink button on somebody's only console could never
+    /// work. Nothing is stranded: the account is still there to log in to and
+    /// still there to link a console back onto.
     #[test]
-    fn unlinking_the_last_console_is_refused() {
+    fn an_account_can_unlink_its_last_console_and_link_one_again() {
         let db = Db::in_memory().unwrap();
         let a = id(0x1111_1111);
         let b = id(0x2222_2222);
         db.record_login(&a, &key(1), None, true).unwrap();
         db.record_login(&b, &key(2), None, true).unwrap();
         let account = account_with(&db, "Grisu", "A", &a);
-        assert!(db.unlink_identity(&a, account.id).is_err());
+
+        db.unlink_identity(&a, account.id).unwrap();
+        assert!(db.identities_for(account.id).unwrap().is_empty());
 
         db.link_identity(&b, account.id).unwrap();
-        db.unlink_identity(&a, account.id).unwrap();
         assert_eq!(db.identities_for(account.id).unwrap().len(), 1);
     }
 

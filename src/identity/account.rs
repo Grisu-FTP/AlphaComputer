@@ -47,8 +47,6 @@ pub enum AccountError {
     AlreadyLinked(String),
     #[error("an account may link at most {MAX_LINKED_IDENTITIES} consoles")]
     TooManyIdentities,
-    #[error("an account must keep at least one console linked to it")]
-    LastIdentity,
 }
 
 /// Names the server needs for itself, or that would let one player impersonate
@@ -260,14 +258,12 @@ pub fn can_link(
     }
 }
 
-/// Unlinking the last console would strand the account behind a login nobody
-/// can perform, since a console is the only way in.
-pub fn can_unlink(linked_count: usize) -> Result<(), AccountError> {
-    if linked_count <= 1 {
-        return Err(AccountError::LastIdentity);
-    }
-    Ok(())
-}
+// **There is no `can_unlink`, and its absence is the decision.** It used to
+// refuse the last console, from a design in which a console was the only way
+// into an account; an account is reached with a username and a password now, so
+// unlinking down to zero strands nothing. Keeping the old rule would have meant
+// that the Unlink button on a player's only console could never work, which is
+// the case it exists for.
 
 #[cfg(test)]
 mod tests {
@@ -406,12 +402,5 @@ mod tests {
             can_link(&taken, AccountId(1), 1),
             Err(AccountError::AlreadyLinked(taken.platform_id.canonical()))
         );
-    }
-
-    #[test]
-    fn an_account_cannot_unlink_its_way_out_of_existence() {
-        assert_eq!(can_unlink(1), Err(AccountError::LastIdentity));
-        assert_eq!(can_unlink(0), Err(AccountError::LastIdentity));
-        assert_eq!(can_unlink(2), Ok(()));
     }
 }

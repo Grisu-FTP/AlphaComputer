@@ -55,5 +55,23 @@ Name a test after the property it defends, not the function it calls —
 
 - NAT-PMP/PCP on the console side — belongs in the 3DAlpha repo; the gateway
   address is already available there via `NETOPT_ROUTING_TABLE`.
-- The client half of this protocol. None of this has spoken to a console.
 - Friend lists: the table exists, nothing reads or writes it.
+- **One relay allocation per session.** `Relay::allocate` keys them by session
+  id, so a host whose second guest also fails to punch would take the first
+  guest's allocation. 3DAlpha refuses the second relayed guest rather than
+  breaking the first; lifting the limit means keying allocations by pair.
+
+## Done since, and where the other half lives
+
+The client half exists: 3DAlpha's `core/net/ac_wire.{hpp,cpp}` (this codec in
+C++), `ac_client` (the login and the errands), `ac_link` (the punch, the relay
+and the demultiplexing) and `platform/ctr/online.{hpp,cpp}`. Two things keep the
+two implementations honest and both should be kept working:
+
+- `cargo run --example wire_vectors > ../3DAlpha/tests/ac_wire_vectors.hpp`
+  prints this encoder's bytes for every message, and the console's test suite
+  asserts its own encoder produces them and its decoder reads them back.
+  **Re-run it whenever `wire::PROTOCOL` moves.**
+- `./build-host/3dalpha --online <server> host` and `... join <code>` in that
+  repository drive two consoles through this server for real -- login,
+  introduction, punch and a full session handshake.
