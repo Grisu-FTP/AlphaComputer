@@ -16,7 +16,128 @@ use crate::identity::auth::PublicKey;
 use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
 
-pub const SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
+/// One schema version. **Never edit a migration that has shipped** -- add
+/// another. `user_version` in the database file says which of these have run.
+struct Migration {
+    version: i32,
+    sql: &'static str,
+}
+
+/// In order. The runner applies every entry above the database's current
+/// version, each in its own transaction.
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    sql: include_str!("../migrations/0001_initial.sql"),
+}];
+
+/// The version a fresh database ends up at.
+pub const SCHEMA_VERSION: i32 = 1;
+
+/// Applies whatever is missing.
+///
+/// **`CREATE TABLE IF NOT EXISTS` is not a migration**, which is what this
+/// function exists to fix: against a database whose `account` table already
+/// existed, the initial schema silently skipped the table and then failed
+/// creating an index on a column that had never been added. Versioning it means
+/// a schema change reaches an existing file instead of erroring on it.
+fn migrate(conn: &Connection) -> Result<()> {
+    let mut version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+    if version == 0 && table_exists(conn, "account")? {
+        // A database written before this runner existed. It has tables but no
+        // stamp, so bring it up to v1 by hand and then stamp it.
+        adopt_unversioned(conn)?;
+        version = 1;
+    }
+
+    for migration in MIGRATIONS {
+        if migration.version <= version {
+            continue;
+        }
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(migration.sql)
+            .with_context(|| format!("applying migration {}", migration.version))?;
+        // `user_version` takes no parameters, so it is formatted in -- from an
+        // integer constant in this file, never from input.
+        tx.execute_batch(&format!("PRAGMA user_version = {}", migration.version))?;
+        tx.commit()?;
+        tracing::info!(version = migration.version, "applied schema migration");
+        version = migration.version;
+    }
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )?)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Brings a database written before `user_version` was stamped up to v1.
+///
+/// **This exists for the databases created between the first two commits of this
+/// repository and nothing else.** Once no such file is in use it can be deleted
+/// along with its call. It is deliberately additive: the only destructive step
+/// is `web_session`, whose rows are browser sessions that cost nothing to lose
+/// and whose columns changed nullability, which SQLite cannot alter in place.
+fn adopt_unversioned(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+
+    if !has_column(&tx, "account", "password_hash")? {
+        // An empty hash can never verify -- `PasswordHash::new("")` fails and
+        // `password::verify` returns false -- so an account that predates
+        // passwords fails closed rather than being open.
+        tx.execute_batch(
+            "ALTER TABLE account ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''",
+        )?;
+        tracing::warn!(
+            "this database predates passwords; existing accounts cannot sign in \
+             until an operator sets a hash for them"
+        );
+    }
+    if !has_column(&tx, "account", "email")? {
+        tx.execute_batch("ALTER TABLE account ADD COLUMN email TEXT")?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS account_email
+           ON account(email) WHERE email IS NOT NULL",
+    )?;
+
+    // `platform`/`platform_id` went from NOT NULL to nullable and gained a
+    // CHECK. Recreating is the only way; the rows are ephemeral.
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS web_session;
+         CREATE TABLE web_session (
+             token       TEXT    PRIMARY KEY,
+             account_id  INTEGER REFERENCES account(id) ON DELETE CASCADE,
+             platform    TEXT,
+             platform_id TEXT,
+             created_at  INTEGER NOT NULL,
+             expires_at  INTEGER NOT NULL,
+             CHECK (account_id IS NOT NULL OR (platform IS NOT NULL AND platform_id IS NOT NULL))
+         );
+         CREATE INDEX IF NOT EXISTS web_session_expiry ON web_session(expires_at);",
+    )?;
+
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+    tx.commit()?;
+    tracing::info!("adopted a database that predates schema versioning");
+    Ok(())
+}
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -50,8 +171,20 @@ impl Db {
     }
 
     fn from_connection(conn: Connection) -> Result<Self> {
-        conn.execute_batch(SCHEMA).context("applying the schema")?;
+        // Connection-level pragmas, not schema. `journal_mode` in particular
+        // cannot run inside the transaction a migration is applied in.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .context("enabling WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .context("enabling foreign keys")?;
+        migrate(&conn).context("applying the schema")?;
         Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    /// The schema version this file is at. For tests and for `--version`-style
+    /// reporting.
+    pub fn schema_version(&self) -> Result<i32> {
+        self.with(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?))
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -774,5 +907,219 @@ mod tests {
     fn stats_for_an_unknown_identity_are_zero_not_an_error() {
         let db = Db::in_memory().unwrap();
         assert_eq!(db.stats_for(&id(0x9999_9999)).unwrap(), PlayStats::default());
+    }
+
+    /// **The exact failure a stale database produced**: `CREATE TABLE IF NOT
+    /// EXISTS account` was a no-op, so the following index referenced an `email`
+    /// column that had never been added, and startup died with
+    /// "no such column: email".
+    ///
+    /// The schema below is this repository's first commit, verbatim.
+    const LEGACY_SCHEMA: &str = r##"-- AlphaComputer schema.
+--
+-- Two tables carry identity and they are deliberately separate: an `identity`
+-- is a console, created for you the first time you connect; an `account` is
+-- something you make on the website, and several consoles may point at one.
+-- A player who never visits the website has identities and no account, which
+-- works completely.
+
+
+CREATE TABLE IF NOT EXISTS account (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Folded to lowercase. This is the uniqueness key; `handle` is decoration.
+    handle_folded TEXT    NOT NULL UNIQUE,
+    handle        TEXT    NOT NULL,
+    display_name  TEXT    NOT NULL,
+    created_at    INTEGER NOT NULL,
+    -- An admin flag, set by hand. There is no way to grant it from the website.
+    is_admin      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS identity (
+    -- `3ds`, `wiiu`, `pc`. The namespace is half the primary key, which is what
+    -- stops the same friend code on two platforms being one player.
+    platform      TEXT    NOT NULL,
+    platform_id   TEXT    NOT NULL,
+    -- 32 raw bytes, bound on first claim and never rebound automatically.
+    public_key    BLOB    NOT NULL,
+    -- The friend list's screen name, refreshed on each login. The display name
+    -- when no account is linked.
+    platform_name TEXT,
+    account_id    INTEGER REFERENCES account(id) ON DELETE SET NULL,
+    claimed_at    INTEGER NOT NULL,
+    last_seen     INTEGER NOT NULL,
+    PRIMARY KEY (platform, platform_id)
+);
+
+CREATE INDEX IF NOT EXISTS identity_by_account ON identity(account_id);
+
+-- A short code shown on a console and typed into the website. This is the only
+-- way in: there are no passwords, because the console is the credential.
+CREATE TABLE IF NOT EXISTS link_code (
+    code        TEXT    PRIMARY KEY,
+    platform    TEXT    NOT NULL,
+    platform_id TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    used_at     INTEGER,
+    FOREIGN KEY (platform, platform_id) REFERENCES identity(platform, platform_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS link_code_expiry ON link_code(expires_at);
+
+CREATE TABLE IF NOT EXISTS web_session (
+    token      TEXT    PRIMARY KEY,
+    account_id INTEGER REFERENCES account(id) ON DELETE CASCADE,
+    -- A console may be logged in before it has an account, to create one.
+    platform    TEXT   NOT NULL,
+    platform_id TEXT   NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS web_session_expiry ON web_session(expires_at);
+
+-- Friends are between accounts where both sides have one, and between
+-- identities otherwise. Storing the pair ordered means one row per friendship.
+CREATE TABLE IF NOT EXISTS friendship (
+    low_platform   TEXT    NOT NULL,
+    low_id         TEXT    NOT NULL,
+    high_platform  TEXT    NOT NULL,
+    high_id        TEXT    NOT NULL,
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY (low_platform, low_id, high_platform, high_id)
+);
+
+-- Aggregate play statistics, for the website. Counters only: AlphaComputer
+-- never sees a world, so there is nothing here about one.
+CREATE TABLE IF NOT EXISTS play_stats (
+    platform       TEXT    NOT NULL,
+    platform_id    TEXT    NOT NULL,
+    sessions_hosted INTEGER NOT NULL DEFAULT 0,
+    sessions_joined INTEGER NOT NULL DEFAULT 0,
+    -- How connections were actually made, which is the number that says whether
+    -- the punch strategy is working.
+    direct_links    INTEGER NOT NULL DEFAULT 0,
+    relayed_links   INTEGER NOT NULL DEFAULT 0,
+    seconds_online  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform, platform_id),
+    FOREIGN KEY (platform, platform_id) REFERENCES identity(platform, platform_id) ON DELETE CASCADE
+);
+"##;
+
+    fn legacy_file() -> (tempdir::Handle, String) {
+        let handle = tempdir::Handle::new();
+        let path = handle.path();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(LEGACY_SCHEMA).unwrap();
+        // A row from before the change, to prove nothing is lost.
+        conn.execute(
+            "INSERT INTO account (handle_folded, handle, display_name, created_at)
+             VALUES ('grisu', 'Grisu', 'Grisu the Builder', 1)",
+            [],
+        )
+        .unwrap();
+        // A real friend code, checksum and all -- a fabricated one would not
+        // parse back out and the test would be measuring the wrong thing.
+        let code = format!("{:012}", friend_code_for(0x1234_5678));
+        conn.execute(
+            "INSERT INTO identity
+               (platform, platform_id, public_key, platform_name, account_id, claimed_at, last_seen)
+             VALUES ('3ds', ?1, X'00', 'Mii', 1, 1, 1)",
+            params![code],
+        )
+        .unwrap();
+        drop(conn);
+        (handle, path)
+    }
+
+    #[test]
+    fn a_database_from_before_versioning_is_upgraded_not_rejected() {
+        let (_handle, path) = legacy_file();
+
+        // This is the call that used to fail.
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+
+        // The account survived, and has the new columns.
+        let account = db.account_by_handle("grisu").unwrap().unwrap();
+        assert_eq!(account.display_name, "Grisu the Builder");
+        assert_eq!(account.email, None);
+
+        // Its console is still linked.
+        assert_eq!(db.identities_for(account.id).unwrap().len(), 1);
+
+        // An account that predates passwords cannot sign in, but also is not
+        // open: an empty hash never verifies.
+        assert!(db.verify_password_login("grisu", "").unwrap().is_none());
+        assert!(db.verify_password_login("grisu", "anything").unwrap().is_none());
+
+        // And the new columns work from here on.
+        let hash = crate::identity::password::hash("a good long password").unwrap();
+        db.set_password_hash(account.id, &hash).unwrap();
+        assert!(db
+            .verify_password_login("grisu", "a good long password")
+            .unwrap()
+            .is_some());
+        db.set_email(account.id, Some("a@b.com")).unwrap();
+    }
+
+    /// Opening the same file twice must not try to migrate it again.
+    #[test]
+    fn migration_is_idempotent_across_reopens() {
+        let (_handle, path) = legacy_file();
+        for _ in 0..3 {
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+            assert!(db.account_by_handle("grisu").unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn a_fresh_file_is_stamped_with_the_current_version() {
+        let handle = tempdir::Handle::new();
+        let path = handle.path();
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(db);
+        // Reopening a fresh file is also a no-op.
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn an_in_memory_database_is_migrated_too() {
+        assert_eq!(Db::in_memory().unwrap().schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    /// A scratch file that removes itself, so these tests leave nothing behind.
+    mod tempdir {
+        pub struct Handle(std::path::PathBuf);
+
+        impl Handle {
+            pub fn new() -> Self {
+                let mut path = std::env::temp_dir();
+                let unique = format!(
+                    "alphacomputer-test-{}-{:?}.db",
+                    std::process::id(),
+                    std::thread::current().id()
+                );
+                path.push(unique);
+                let _ = std::fs::remove_file(&path);
+                Self(path)
+            }
+
+            pub fn path(&self) -> String {
+                self.0.to_string_lossy().to_string()
+            }
+        }
+
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+                }
+            }
+        }
     }
 }

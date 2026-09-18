@@ -106,7 +106,7 @@ src/db.rs       SQLite, one file
 
 ## State
 
-**124 tests pass. Nothing has run against a real console.** Every claim here about
+**128 tests pass. Nothing has run against a real console.** Every claim here about
 the 3DS side is read off devkitPro headers on the development machine and cited
 where it is made; the client half of this protocol does not exist yet.
 

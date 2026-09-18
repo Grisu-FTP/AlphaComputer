@@ -26,6 +26,10 @@ rather than implementing it.
 - **Nothing without the magic gets a reply.** The server must never be a UDP
   reflector. This was a real bug caught by a test, not a hypothetical.
 - **Escape everything on the way into HTML.** Mii names are attacker-controlled.
+- **Schema changes are migrations, never edits.** Add an entry to `MIGRATIONS`
+  with the next version; do not touch one that has shipped. `CREATE TABLE IF NOT
+  EXISTS` silently skips an existing table and the next statement then fails on a
+  column that was never added — that is a real bug this repository already had.
 - **Never echo a password back into a page**, and never let an auth failure say
   which half was wrong. Both have tests; keep them passing.
 - **Comment the why, never the what.** Match the existing density: a comment
@@ -35,7 +39,7 @@ rather than implementing it.
 ## Tests
 
 ```sh
-cargo test              # 124, all of them fast
+cargo test              # 128, all of them fast
 cargo clippy --all-targets
 ```
 

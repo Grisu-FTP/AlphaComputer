@@ -6,9 +6,6 @@
 -- several consoles may point at one. A player who never visits the website has
 -- identities and no account, which works completely.
 
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS account (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     -- Folded to lowercase. This is the uniqueness key and the login username;
@@ -49,8 +46,9 @@ CREATE TABLE IF NOT EXISTS identity (
 
 CREATE INDEX IF NOT EXISTS identity_by_account ON identity(account_id);
 
--- A short code shown on a console and typed into the website. This is the only
--- way in: there are no passwords, because the console is the credential.
+-- A short code shown on a console and typed into the website. It proves
+-- possession of a console, which is what links that console to an account -- and,
+-- once linked, what lets a player sign in from the console without a password.
 CREATE TABLE IF NOT EXISTS link_code (
     code        TEXT    PRIMARY KEY,
     platform    TEXT    NOT NULL,

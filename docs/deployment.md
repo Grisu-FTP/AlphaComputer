@@ -89,6 +89,23 @@ location / {
 `PrivateTmp`, `NoNewPrivileges`, a restricted address family set and a writable
 `StateDirectory` for the database. It needs no privileged port and no capability.
 
+## Schema changes
+
+The database file carries its version in SQLite's `user_version`. On startup the
+server applies every migration above that number, each in its own transaction,
+and stamps the new version. **Upgrading the binary is enough; there is no
+migration command to remember.**
+
+A file written before versioning existed (anything created between this
+repository's first two commits) is detected and adopted automatically — the
+missing columns are added and the file is stamped. That path logs
+`adopted a database that predates schema versioning`. Accounts in such a file
+predate passwords and cannot sign in until an operator sets a hash for them; they
+are not open, because an empty hash never verifies.
+
+**Never edit a migration that has shipped.** Add another. `CREATE TABLE IF NOT
+EXISTS` is not a migration and will silently skip a table that already exists.
+
 ## Backups
 
 One SQLite file. `sqlite3 alphacomputer.db ".backup out.db"` while running — do
