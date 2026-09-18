@@ -1,0 +1,43 @@
+# Maintainer: Grisu-FTP
+pkgname=alphacomputer
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Matchmaking, identity and NAT traversal for the Minecraft ports. It does not simulate a world."
+arch=('x86_64' 'aarch64')
+url="https://github.com/Grisu-FTP/AlphaComputer"
+license=('custom')
+depends=('gcc-libs')
+makedepends=('cargo')
+backup=('etc/alphacomputer/alphacomputer.toml')
+options=('!lto')
+
+prepare() {
+  cd "$startdir/.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$startdir/.."
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-features
+}
+
+check() {
+  cd "$startdir/.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 target/release/alphacomputer "$pkgdir/usr/bin/alphacomputer"
+  install -Dm644 packaging/alphacomputer.service \
+    "$pkgdir/usr/lib/systemd/system/alphacomputer.service"
+  install -Dm644 alphacomputer.toml.example \
+    "$pkgdir/etc/alphacomputer/alphacomputer.toml"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  for doc in docs/*.md; do
+    install -Dm644 "$doc" "$pkgdir/usr/share/doc/$pkgname/$(basename "$doc")"
+  done
+}

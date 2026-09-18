@@ -1,0 +1,32 @@
+//! The packets a console and AlphaComputer exchange.
+//!
+//! **Big-endian, no length prefix on the datagram itself** -- UDP already
+//! delivers a whole frame or none of it, so framing is the transport's job and
+//! not ours. The shape deliberately echoes `core/net/link.hpp` in 3DAlpha: this
+//! is a control channel, it is small, and it must be decodable by a C++ reader
+//! on an ARM11 without an allocator in the hot path.
+//!
+//! **Nothing here carries world data.** The largest message is a session list.
+//! Once two consoles are introduced they talk to each other, and this server
+//! stops being in the path -- unless a relay was needed, which is a different
+//! socket and a different module.
+
+pub mod codec;
+pub mod msg;
+
+pub use codec::{Reader, Writer, WireError};
+pub use msg::{ClientMsg, ServerMsg, MsgId};
+
+/// Bumped when any message changes shape. A console and a server that disagree
+/// refuse each other at `Hello` rather than misreading each other's bytes --
+/// the same rule `link::kProtocol` follows on the console side.
+pub const PROTOCOL: u16 = 1;
+
+/// Every datagram starts with this, so a stray packet on the port is dropped
+/// without being parsed. Four bytes: "ACMP".
+pub const MAGIC: [u8; 4] = *b"ACMP";
+
+/// A control datagram is never large. Well under any plausible path MTU, so
+/// these are not fragmented and a lost one is a lost message rather than a
+/// lost half of one.
+pub const MAX_DATAGRAM: usize = 1200;

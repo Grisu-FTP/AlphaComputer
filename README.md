@@ -1,0 +1,114 @@
+# AlphaComputer
+
+A small Linux server that introduces consoles to each other, so that nobody has
+to forward a port.
+
+It is built for the Minecraft ports in this account — today
+[3DAlpha](https://github.com/Grisu-FTP/3DAlpha), a Minecraft Alpha 1.1.2 client
+for the 3DS, and whatever follows it.
+
+**It does not simulate a world.** No chunk, block or entity is ever parsed here.
+Consoles run the game; this process tells them where to find each other, holds a
+directory of open sessions, and forwards bytes for the pairs that cannot be
+introduced any other way. That is the whole job.
+
+## What it does
+
+| | |
+|---|---|
+| **Rendezvous** | Reports each console's public address and introduces two of them at the same instant, so their NATs open for each other. |
+| **Directory** | Open sessions, browsable, with a six-character join code. |
+| **Relay** | For connections a hole punch cannot make — symmetric and carrier-grade NAT. Bounded, blind, and a last resort. |
+| **Identity** | One player across platforms, with cross-play collisions made structurally impossible. |
+| **Website** | Stats, and the account settings where several consoles become one player. |
+
+## The identity model in one screen
+
+**A friend code is an identifier, not a credential.** This was checked, not
+assumed: `FRD_PrincipalIdToFriendCode` and `FRD_FriendCodeToPrincipalId` are a
+pure reversible pair, so anyone can mint a valid-looking friend code for any
+principal ID; and `PS_SignRsaSha256` signs with a key the *caller* supplies, so
+it attests to nothing. On a modded console there is no attestation to be had.
+
+So identity is **staked, not proved**:
+
+```
+first contact   claim 3ds:000123456789 + ed25519 key   ->  bound, owned
+every login     sign a server nonce                    ->  verified
+wrong key                                              ->  refused
+```
+
+Collisions are prevented by namespacing rather than by hoping:
+
+```
+3ds:000123456789   ≠   wiiu:000123456789      different platforms, different players
+Steve#A1B2         ≠   Steve#C3D4             same name, different consoles
+```
+
+Display names follow one rule: **the friend-list name until you make an account,
+the account name afterwards, everywhere at once.**
+
+The residual risk — squatting an identity whose owner has never connected — is
+real, bounded, and written down in [docs/identity.md](docs/identity.md) rather
+than papered over.
+
+## Getting in, as a player
+
+No password. The console is the credential.
+
+1. On the console: **Multiplayer → Internet → Link this console**.
+2. It shows eight characters.
+3. Type them into the website.
+
+That code lasts ten minutes and works once.
+
+## Build and run
+
+```sh
+cargo build --release
+./target/release/alphacomputer alphacomputer.toml
+```
+
+Arch packaging is in [`packaging/`](packaging) — `cd packaging && makepkg -si`
+installs the binary, a hardened systemd unit and a default config. Full
+instructions in [docs/deployment.md](docs/deployment.md).
+
+You open **two UDP ports on this server, once**. Players open nothing. That is the
+trade.
+
+## Layout
+
+```
+src/identity/   platform ids, TOFU auth, accounts and linking
+src/wire/       the console protocol: bounds-checked codec and message set
+src/rendezvous/ the control plane and the punch coordinator
+src/relay/      the blind forwarder and its budgets
+src/directory/  open sessions and join codes
+src/web/        link codes, pages, routes
+src/db.rs       SQLite, one file
+```
+
+## Documentation
+
+- [docs/identity.md](docs/identity.md) — why the friend code cannot be verified,
+  what is done instead, and the residual risk
+- [docs/nat-traversal.md](docs/nat-traversal.md) — the three tiers and how the
+  choice between them is made
+- [docs/protocol.md](docs/protocol.md) — the wire format
+- [docs/deployment.md](docs/deployment.md) — Arch, systemd, ports, backups
+
+## State
+
+**98 tests pass. Nothing has run against a real console.** Every claim here about
+the 3DS side is read off devkitPro headers on the development machine and cited
+where it is made; the client half of this protocol does not exist yet.
+
+The number worth watching once it does is the direct-connection percentage on the
+front page. If it is high, the punch strategy works and the relay is nearly free.
+If it is low, the relay is quietly paying for everything.
+
+## Licence
+
+**Not yet chosen.** `Cargo.toml` carries `publish = false` and the `PKGBUILD` says
+`custom` until it is. A network server that people connect to is exactly the case
+AGPL was written for, if that matters to you.

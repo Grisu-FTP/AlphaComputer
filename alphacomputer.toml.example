@@ -1,0 +1,25 @@
+# AlphaComputer configuration. Every key has a default; an unknown key is an error.
+
+# The control port consoles talk to. Must be reachable from the internet.
+rendezvous_addr = "0.0.0.0:7717"
+
+# The relay port. A separate socket so game traffic never contends with control.
+relay_addr = "0.0.0.0:7718"
+
+# The website. Bind to localhost and put a reverse proxy in front for TLS.
+web_addr = "127.0.0.1:8080"
+
+database = "/var/lib/alphacomputer/alphacomputer.db"
+
+max_sessions = 512
+
+# The bandwidth dial: how many relayed pairs may run at once.
+max_relays = 64
+
+# Set false to run as a pure introducer. Consoles behind carrier-grade NAT will
+# then fail to connect at all, which is the trade being made.
+relay_enabled = true
+
+# REQUIRED when relay_enabled. The address consoles should send relay traffic to
+# — what they can actually reach, not the bind address.
+# relay_public_addr = "203.0.113.10:7718"

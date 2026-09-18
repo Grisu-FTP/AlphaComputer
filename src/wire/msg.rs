@@ -1,0 +1,644 @@
+//! The message set. Every variant encodes and decodes here and nowhere else.
+
+use std::net::SocketAddr;
+
+use super::codec::{Reader, WireError, Writer};
+use super::PROTOCOL;
+
+pub const MAX_NAME: usize = 32;
+pub const MAX_ID: usize = 64;
+pub const MAX_REASON: usize = 128;
+pub const MAX_SESSIONS: usize = 16;
+pub const MAX_CANDIDATES: usize = 4;
+pub const JOIN_CODE_LEN: usize = 6;
+pub const LINK_CODE_LEN: usize = 8;
+pub const TOKEN_LEN: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MsgId {
+    Hello = 0x01,
+    Challenge = 0x02,
+    Auth = 0x03,
+    AuthOk = 0x04,
+    AuthFail = 0x05,
+    Keepalive = 0x10,
+    KeepaliveAck = 0x11,
+    HostSession = 0x20,
+    SessionOpened = 0x21,
+    CloseSession = 0x22,
+    ListSessions = 0x24,
+    SessionList = 0x25,
+    JoinRequest = 0x26,
+    PunchNow = 0x27,
+    PunchResult = 0x28,
+    RelayAllocated = 0x29,
+    RequestLinkCode = 0x2A,
+    LinkCode = 0x2B,
+    Error = 0xFF,
+}
+
+impl MsgId {
+    fn from_u8(v: u8) -> Result<Self, WireError> {
+        use MsgId::*;
+        Ok(match v {
+            0x01 => Hello,
+            0x02 => Challenge,
+            0x03 => Auth,
+            0x04 => AuthOk,
+            0x05 => AuthFail,
+            0x10 => Keepalive,
+            0x11 => KeepaliveAck,
+            0x20 => HostSession,
+            0x21 => SessionOpened,
+            0x22 => CloseSession,
+            0x24 => ListSessions,
+            0x25 => SessionList,
+            0x26 => JoinRequest,
+            0x27 => PunchNow,
+            0x28 => PunchResult,
+            0x29 => RelayAllocated,
+            0x2A => RequestLinkCode,
+            0x2B => LinkCode,
+            0xFF => Error,
+            other => return Err(WireError::UnknownMessage(other)),
+        })
+    }
+}
+
+/// One way a peer might be reachable. **The LAN address is sent as well as the
+/// reflexive one** so that two consoles on the same wireless network connect
+/// directly instead of hairpinning out to the internet and back -- which many
+/// home routers refuse to do at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Candidate {
+    pub addr: SocketAddr,
+    pub kind: CandidateKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CandidateKind {
+    /// The address the peer believes it has locally.
+    Local = 0,
+    /// The address this server saw the peer's packets come from.
+    Reflexive = 1,
+}
+
+impl CandidateKind {
+    fn from_u8(v: u8) -> Result<Self, WireError> {
+        match v {
+            0 => Ok(CandidateKind::Local),
+            1 => Ok(CandidateKind::Reflexive),
+            other => Err(WireError::BadEnum(other)),
+        }
+    }
+}
+
+fn write_candidate(w: &mut Writer, c: &Candidate) {
+    w.u8(c.kind as u8).addr(c.addr);
+}
+
+fn read_candidate(r: &mut Reader) -> Result<Candidate, WireError> {
+    let kind = CandidateKind::from_u8(r.u8()?)?;
+    Ok(Candidate { addr: r.addr()?, kind })
+}
+
+/// A session as it appears in the browser list. Deliberately small: this is a
+/// directory entry, not a world.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: u64,
+    pub join_code: String,
+    pub host_name: String,
+    pub world_name: String,
+    /// Which port -- `3ds`, `wiiu`. Cross-play is allowed, but a player should
+    /// see what they are joining.
+    pub game: String,
+    pub players: u8,
+    pub max_players: u8,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientMsg {
+    Hello {
+        protocol: u16,
+        identity: String,
+        public_key: [u8; 32],
+    },
+    Auth {
+        signature: [u8; 64],
+        platform_name: Option<String>,
+    },
+    Keepalive {
+        token: [u8; TOKEN_LEN],
+    },
+    HostSession {
+        token: [u8; TOKEN_LEN],
+        world_name: String,
+        game: String,
+        max_players: u8,
+        locked: bool,
+        local_addr: Option<SocketAddr>,
+    },
+    CloseSession {
+        token: [u8; TOKEN_LEN],
+    },
+    ListSessions {
+        token: [u8; TOKEN_LEN],
+        game: Option<String>,
+    },
+    JoinRequest {
+        token: [u8; TOKEN_LEN],
+        /// Either a code typed by the player or an id picked from the list.
+        join_code: Option<String>,
+        session_id: u64,
+        local_addr: Option<SocketAddr>,
+    },
+    /// Whether the hole punch worked. **The server needs to be told**, because
+    /// it cannot observe a direct link it is not part of, and a failure is what
+    /// triggers the relay.
+    PunchResult {
+        token: [u8; TOKEN_LEN],
+        session_id: u64,
+        connected: bool,
+    },
+    RequestLinkCode {
+        token: [u8; TOKEN_LEN],
+    },
+}
+
+impl ClientMsg {
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut w = match self {
+            ClientMsg::Hello { protocol, identity, public_key } => {
+                let mut w = Writer::open(MsgId::Hello as u8);
+                w.u16(*protocol).string(identity, MAX_ID).bytes(public_key);
+                w
+            }
+            ClientMsg::Auth { signature, platform_name } => {
+                let mut w = Writer::open(MsgId::Auth as u8);
+                w.bytes(signature).opt_string(platform_name.as_deref(), MAX_NAME);
+                w
+            }
+            ClientMsg::Keepalive { token } => {
+                let mut w = Writer::open(MsgId::Keepalive as u8);
+                w.bytes(token);
+                w
+            }
+            ClientMsg::HostSession { token, world_name, game, max_players, locked, local_addr } => {
+                let mut w = Writer::open(MsgId::HostSession as u8);
+                w.bytes(token)
+                    .string(world_name, MAX_NAME)
+                    .string(game, MAX_NAME)
+                    .u8(*max_players)
+                    .bool(*locked)
+                    .opt_addr(*local_addr);
+                w
+            }
+            ClientMsg::CloseSession { token } => {
+                let mut w = Writer::open(MsgId::CloseSession as u8);
+                w.bytes(token);
+                w
+            }
+            ClientMsg::ListSessions { token, game } => {
+                let mut w = Writer::open(MsgId::ListSessions as u8);
+                w.bytes(token).opt_string(game.as_deref(), MAX_NAME);
+                w
+            }
+            ClientMsg::JoinRequest { token, join_code, session_id, local_addr } => {
+                let mut w = Writer::open(MsgId::JoinRequest as u8);
+                w.bytes(token)
+                    .opt_string(join_code.as_deref(), JOIN_CODE_LEN)
+                    .u64(*session_id)
+                    .opt_addr(*local_addr);
+                w
+            }
+            ClientMsg::PunchResult { token, session_id, connected } => {
+                let mut w = Writer::open(MsgId::PunchResult as u8);
+                w.bytes(token).u64(*session_id).bool(*connected);
+                w
+            }
+            ClientMsg::RequestLinkCode { token } => {
+                let mut w = Writer::open(MsgId::RequestLinkCode as u8);
+                w.bytes(token);
+                w
+            }
+        };
+        std::mem::take(&mut w).finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::open(bytes)?;
+        let id = MsgId::from_u8(r.u8()?)?;
+        let msg = match id {
+            MsgId::Hello => {
+                let protocol = r.u16()?;
+                // Refused here rather than deeper in: a version mismatch must
+                // not be parsed with this version's field layout.
+                if protocol != PROTOCOL {
+                    return Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: protocol });
+                }
+                ClientMsg::Hello {
+                    protocol,
+                    identity: r.string(MAX_ID)?,
+                    public_key: r.array::<32>()?,
+                }
+            }
+            MsgId::Auth => ClientMsg::Auth {
+                signature: r.array::<64>()?,
+                platform_name: r.opt_string(MAX_NAME)?,
+            },
+            MsgId::Keepalive => ClientMsg::Keepalive { token: r.array()? },
+            MsgId::HostSession => ClientMsg::HostSession {
+                token: r.array()?,
+                world_name: r.string(MAX_NAME)?,
+                game: r.string(MAX_NAME)?,
+                max_players: r.u8()?,
+                locked: r.bool()?,
+                local_addr: r.opt_addr()?,
+            },
+            MsgId::CloseSession => ClientMsg::CloseSession { token: r.array()? },
+            MsgId::ListSessions => ClientMsg::ListSessions {
+                token: r.array()?,
+                game: r.opt_string(MAX_NAME)?,
+            },
+            MsgId::JoinRequest => ClientMsg::JoinRequest {
+                token: r.array()?,
+                join_code: r.opt_string(JOIN_CODE_LEN)?,
+                session_id: r.u64()?,
+                local_addr: r.opt_addr()?,
+            },
+            MsgId::PunchResult => ClientMsg::PunchResult {
+                token: r.array()?,
+                session_id: r.u64()?,
+                connected: r.bool()?,
+            },
+            MsgId::RequestLinkCode => ClientMsg::RequestLinkCode { token: r.array()? },
+            other => return Err(WireError::UnknownMessage(other as u8)),
+        };
+        r.finish()?;
+        Ok(msg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerMsg {
+    Challenge {
+        nonce: [u8; 32],
+        /// What this server saw as the sender's address. The console shows it
+        /// on the debug page and offers it as a candidate.
+        reflexive: SocketAddr,
+    },
+    AuthOk {
+        token: [u8; TOKEN_LEN],
+        display_name: String,
+        account_handle: Option<String>,
+        /// True when this login *created* the binding. The console shows the
+        /// key fingerprint once, so a player has something to compare against
+        /// if the identity is ever disputed.
+        first_claim: bool,
+        key_fingerprint: String,
+    },
+    AuthFail {
+        reason: String,
+    },
+    KeepaliveAck {
+        reflexive: SocketAddr,
+    },
+    SessionOpened {
+        session_id: u64,
+        join_code: String,
+    },
+    SessionList {
+        sessions: Vec<SessionInfo>,
+    },
+    /// Both peers get this at the same moment and start sending to each other.
+    PunchNow {
+        session_id: u64,
+        peer_name: String,
+        candidates: Vec<Candidate>,
+        /// A shared secret both ends put in their punch packets, so each can
+        /// tell a real peer from a stray datagram.
+        punch_token: [u8; TOKEN_LEN],
+        /// How long to keep trying before reporting failure.
+        window_ms: u16,
+    },
+    RelayAllocated {
+        session_id: u64,
+        relay: SocketAddr,
+        token: [u8; TOKEN_LEN],
+    },
+    LinkCode {
+        code: String,
+        expires_in_s: u16,
+    },
+    Error {
+        reason: String,
+    },
+}
+
+impl ServerMsg {
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut w = match self {
+            ServerMsg::Challenge { nonce, reflexive } => {
+                let mut w = Writer::open(MsgId::Challenge as u8);
+                w.bytes(nonce).addr(*reflexive);
+                w
+            }
+            ServerMsg::AuthOk { token, display_name, account_handle, first_claim, key_fingerprint } => {
+                let mut w = Writer::open(MsgId::AuthOk as u8);
+                w.bytes(token)
+                    .string(display_name, MAX_NAME)
+                    .opt_string(account_handle.as_deref(), MAX_NAME)
+                    .bool(*first_claim)
+                    .string(key_fingerprint, 32);
+                w
+            }
+            ServerMsg::AuthFail { reason } => {
+                let mut w = Writer::open(MsgId::AuthFail as u8);
+                w.string(reason, MAX_REASON);
+                w
+            }
+            ServerMsg::KeepaliveAck { reflexive } => {
+                let mut w = Writer::open(MsgId::KeepaliveAck as u8);
+                w.addr(*reflexive);
+                w
+            }
+            ServerMsg::SessionOpened { session_id, join_code } => {
+                let mut w = Writer::open(MsgId::SessionOpened as u8);
+                w.u64(*session_id).string(join_code, JOIN_CODE_LEN);
+                w
+            }
+            ServerMsg::SessionList { sessions } => {
+                let mut w = Writer::open(MsgId::SessionList as u8);
+                let shown = sessions.len().min(MAX_SESSIONS);
+                w.u8(shown as u8);
+                for s in &sessions[..shown] {
+                    w.u64(s.id)
+                        .string(&s.join_code, JOIN_CODE_LEN)
+                        .string(&s.host_name, MAX_NAME)
+                        .string(&s.world_name, MAX_NAME)
+                        .string(&s.game, MAX_NAME)
+                        .u8(s.players)
+                        .u8(s.max_players)
+                        .bool(s.locked);
+                }
+                w
+            }
+            ServerMsg::PunchNow { session_id, peer_name, candidates, punch_token, window_ms } => {
+                let mut w = Writer::open(MsgId::PunchNow as u8);
+                w.u64(*session_id).string(peer_name, MAX_NAME);
+                let shown = candidates.len().min(MAX_CANDIDATES);
+                w.u8(shown as u8);
+                for c in &candidates[..shown] {
+                    write_candidate(&mut w, c);
+                }
+                w.bytes(punch_token).u16(*window_ms);
+                w
+            }
+            ServerMsg::RelayAllocated { session_id, relay, token } => {
+                let mut w = Writer::open(MsgId::RelayAllocated as u8);
+                w.u64(*session_id).addr(*relay).bytes(token);
+                w
+            }
+            ServerMsg::LinkCode { code, expires_in_s } => {
+                let mut w = Writer::open(MsgId::LinkCode as u8);
+                w.string(code, LINK_CODE_LEN).u16(*expires_in_s);
+                w
+            }
+            ServerMsg::Error { reason } => {
+                let mut w = Writer::open(MsgId::Error as u8);
+                w.string(reason, MAX_REASON);
+                w
+            }
+        };
+        std::mem::take(&mut w).finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::open(bytes)?;
+        let id = MsgId::from_u8(r.u8()?)?;
+        let msg = match id {
+            MsgId::Challenge => ServerMsg::Challenge {
+                nonce: r.array()?,
+                reflexive: r.addr()?,
+            },
+            MsgId::AuthOk => ServerMsg::AuthOk {
+                token: r.array()?,
+                display_name: r.string(MAX_NAME)?,
+                account_handle: r.opt_string(MAX_NAME)?,
+                first_claim: r.bool()?,
+                key_fingerprint: r.string(32)?,
+            },
+            MsgId::AuthFail => ServerMsg::AuthFail { reason: r.string(MAX_REASON)? },
+            MsgId::KeepaliveAck => ServerMsg::KeepaliveAck { reflexive: r.addr()? },
+            MsgId::SessionOpened => ServerMsg::SessionOpened {
+                session_id: r.u64()?,
+                join_code: r.string(JOIN_CODE_LEN)?,
+            },
+            MsgId::SessionList => ServerMsg::SessionList {
+                sessions: r.list(MAX_SESSIONS, |r| {
+                    Ok(SessionInfo {
+                        id: r.u64()?,
+                        join_code: r.string(JOIN_CODE_LEN)?,
+                        host_name: r.string(MAX_NAME)?,
+                        world_name: r.string(MAX_NAME)?,
+                        game: r.string(MAX_NAME)?,
+                        players: r.u8()?,
+                        max_players: r.u8()?,
+                        locked: r.bool()?,
+                    })
+                })?,
+            },
+            MsgId::PunchNow => ServerMsg::PunchNow {
+                session_id: r.u64()?,
+                peer_name: r.string(MAX_NAME)?,
+                candidates: r.list(MAX_CANDIDATES, read_candidate)?,
+                punch_token: r.array()?,
+                window_ms: r.u16()?,
+            },
+            MsgId::RelayAllocated => ServerMsg::RelayAllocated {
+                session_id: r.u64()?,
+                relay: r.addr()?,
+                token: r.array()?,
+            },
+            MsgId::LinkCode => ServerMsg::LinkCode {
+                code: r.string(LINK_CODE_LEN)?,
+                expires_in_s: r.u16()?,
+            },
+            MsgId::Error => ServerMsg::Error { reason: r.string(MAX_REASON)? },
+            other => return Err(WireError::UnknownMessage(other as u8)),
+        };
+        r.finish()?;
+        Ok(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// Every client message survives the round trip unchanged.
+    #[test]
+    fn client_messages_round_trip() {
+        let cases = vec![
+            ClientMsg::Hello {
+                protocol: PROTOCOL,
+                identity: "3ds:000123456789".into(),
+                public_key: [7; 32],
+            },
+            ClientMsg::Auth { signature: [9; 64], platform_name: Some("Grisu".into()) },
+            ClientMsg::Auth { signature: [0; 64], platform_name: None },
+            ClientMsg::Keepalive { token: [1; TOKEN_LEN] },
+            ClientMsg::HostSession {
+                token: [2; TOKEN_LEN],
+                world_name: "New World".into(),
+                game: "3ds".into(),
+                max_players: 4,
+                locked: true,
+                local_addr: Some(addr("192.168.1.50:7717")),
+            },
+            ClientMsg::CloseSession { token: [3; TOKEN_LEN] },
+            ClientMsg::ListSessions { token: [4; TOKEN_LEN], game: None },
+            ClientMsg::JoinRequest {
+                token: [5; TOKEN_LEN],
+                join_code: Some("ABC123".into()),
+                session_id: 42,
+                local_addr: None,
+            },
+            ClientMsg::PunchResult { token: [6; TOKEN_LEN], session_id: 42, connected: false },
+            ClientMsg::RequestLinkCode { token: [8; TOKEN_LEN] },
+        ];
+        for case in cases {
+            let bytes = case.encode().unwrap();
+            assert_eq!(ClientMsg::decode(&bytes).unwrap(), case, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn server_messages_round_trip() {
+        let cases = vec![
+            ServerMsg::Challenge { nonce: [3; 32], reflexive: addr("203.0.113.7:51000") },
+            ServerMsg::AuthOk {
+                token: [4; TOKEN_LEN],
+                display_name: "Grisu".into(),
+                account_handle: Some("grisu".into()),
+                first_claim: true,
+                key_fingerprint: "abcd-ef01-2345-6789".into(),
+            },
+            ServerMsg::AuthFail { reason: "already bound to a different key".into() },
+            ServerMsg::KeepaliveAck { reflexive: addr("[2001:db8::5]:9000") },
+            ServerMsg::SessionOpened { session_id: 7, join_code: "PIGLIN".into() },
+            ServerMsg::SessionList {
+                sessions: vec![SessionInfo {
+                    id: 1,
+                    join_code: "ABC123".into(),
+                    host_name: "Grisu".into(),
+                    world_name: "New World".into(),
+                    game: "3ds".into(),
+                    players: 2,
+                    max_players: 4,
+                    locked: false,
+                }],
+            },
+            ServerMsg::PunchNow {
+                session_id: 9,
+                peer_name: "Steve#A1B2".into(),
+                candidates: vec![
+                    Candidate { addr: addr("192.168.1.9:7717"), kind: CandidateKind::Local },
+                    Candidate { addr: addr("203.0.113.9:40000"), kind: CandidateKind::Reflexive },
+                ],
+                punch_token: [5; TOKEN_LEN],
+                window_ms: 3000,
+            },
+            ServerMsg::RelayAllocated {
+                session_id: 9,
+                relay: addr("203.0.113.1:7720"),
+                token: [6; TOKEN_LEN],
+            },
+            ServerMsg::LinkCode { code: "K7P2M4QX".into(), expires_in_s: 600 },
+            ServerMsg::Error { reason: "no such session".into() },
+        ];
+        for case in cases {
+            let bytes = case.encode().unwrap();
+            assert_eq!(ServerMsg::decode(&bytes).unwrap(), case, "{case:?}");
+        }
+    }
+
+    /// A build that speaks another protocol is refused at Hello, before any
+    /// field of it is interpreted.
+    #[test]
+    fn a_protocol_mismatch_is_refused_at_hello() {
+        let mut w = Writer::open(MsgId::Hello as u8);
+        w.u16(PROTOCOL + 1).string("3ds:000123456789", MAX_ID).bytes(&[0u8; 32]);
+        let bytes = w.finish().unwrap();
+        assert_eq!(
+            ClientMsg::decode(&bytes),
+            Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: PROTOCOL + 1 })
+        );
+    }
+
+    /// Fuzzing the decoders with truncations of valid messages: none may panic.
+    #[test]
+    fn every_truncation_of_a_valid_message_is_handled() {
+        let full = ServerMsg::PunchNow {
+            session_id: 9,
+            peer_name: "Steve".into(),
+            candidates: vec![Candidate {
+                addr: addr("203.0.113.9:40000"),
+                kind: CandidateKind::Reflexive,
+            }],
+            punch_token: [5; TOKEN_LEN],
+            window_ms: 3000,
+        }
+        .encode()
+        .unwrap();
+        for n in 0..full.len() {
+            let _ = ServerMsg::decode(&full[..n]);
+            let _ = ClientMsg::decode(&full[..n]);
+        }
+
+        // And every single-byte corruption.
+        for i in 0..full.len() {
+            let mut bad = full.clone();
+            bad[i] ^= 0xFF;
+            let _ = ServerMsg::decode(&bad);
+        }
+    }
+
+    #[test]
+    fn a_client_cannot_be_decoded_as_a_server_message() {
+        let bytes = ClientMsg::Keepalive { token: [1; TOKEN_LEN] }.encode().unwrap();
+        assert!(ServerMsg::decode(&bytes).is_err());
+    }
+
+    /// An oversized session list is truncated to what fits rather than failing
+    /// to encode -- a browser showing sixteen worlds is fine, a server that
+    /// cannot answer at all is not.
+    #[test]
+    fn a_long_session_list_is_truncated_not_refused() {
+        let many: Vec<SessionInfo> = (0..64)
+            .map(|i| SessionInfo {
+                id: i,
+                join_code: "ABC123".into(),
+                host_name: "Host".into(),
+                world_name: "World".into(),
+                game: "3ds".into(),
+                players: 1,
+                max_players: 4,
+                locked: false,
+            })
+            .collect();
+        let bytes = ServerMsg::SessionList { sessions: many }.encode().unwrap();
+        let ServerMsg::SessionList { sessions } = ServerMsg::decode(&bytes).unwrap() else {
+            panic!("wrong variant");
+        };
+        assert_eq!(sessions.len(), MAX_SESSIONS);
+    }
+}
