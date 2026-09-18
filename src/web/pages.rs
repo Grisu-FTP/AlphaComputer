@@ -167,9 +167,8 @@ Link the consoles afterwards.</p>
 <label for="email" style="margin-top:12px">Email &mdash; optional</label>
 <input id="email" name="email" type="email" value="{e}" autocomplete="email" maxlength="254">
 
-<label for="password" style="margin-top:12px">Password &mdash; at least {pmin} characters</label>
-<input id="password" name="password" type="password" autocomplete="new-password"
-       required minlength="{pmin}">
+<label for="password" style="margin-top:12px">Password</label>
+<input id="password" name="password" type="password" autocomplete="new-password" required>
 
 <label for="confirm" style="margin-top:12px">Password again</label>
 <input id="confirm" name="confirm" type="password" autocomplete="new-password" required>
@@ -182,7 +181,6 @@ password recovery has somewhere to go when it is built. Leave it blank if you
 would rather not.</p>"#,
         min = crate::identity::account::MIN_HANDLE_LEN,
         max = crate::identity::account::MAX_HANDLE_LEN,
-        pmin = crate::identity::password::MIN_LEN,
         u = escape(username),
         d = escape(display),
         e = escape(email),
@@ -319,7 +317,7 @@ pub fn settings(
 <label for="current">Current password</label>
 <input id="current" name="current" type="password" autocomplete="current-password" required>
 <label for="fresh" style="margin-top:12px">New password</label>
-<input id="fresh" name="fresh" type="password" autocomplete="new-password" required minlength="{}">
+<input id="fresh" name="fresh" type="password" autocomplete="new-password" required>
 <label for="confirm" style="margin-top:12px">New password again</label>
 <input id="confirm" name="confirm" type="password" autocomplete="new-password" required>
 <p><button type="submit">Change password</button></p>
@@ -328,7 +326,6 @@ pub fn settings(
         escape(&account.display_name),
         MAX_DISPLAY_NAME_LEN,
         account.email.as_deref().map(escape).unwrap_or_default(),
-        crate::identity::password::MIN_LEN,
     ));
 
     out.push_str(r#"<div class="panel"><h2>Linked consoles</h2><table>

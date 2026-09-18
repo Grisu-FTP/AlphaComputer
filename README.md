@@ -65,9 +65,11 @@ link. The code lasts ten minutes and works once.
 You do not need an account to play at all — a console works on its own under its
 friend-list name. An account is what makes several consoles one player.
 
-Passwords are Argon2id. Login spends the same time whether or not the username
-exists, and says the same thing when either half is wrong, so the form is not a
-username oracle.
+Passwords are Argon2id, and there are **no strength rules** — pick what you
+like, including something short. Login spends the same time whether or not the
+username exists, and says the same thing when either half is wrong, so the form
+is not a username oracle. The trade that comes with that is written down in
+[docs/identity.md](docs/identity.md).
 
 ## Build and run
 
@@ -106,7 +108,7 @@ src/db.rs       SQLite, one file
 
 ## State
 
-**128 tests pass. Nothing has run against a real console.** Every claim here about
+**129 tests pass. Nothing has run against a real console.** Every claim here about
 the 3DS side is read off devkitPro headers on the development machine and cited
 where it is made; the client half of this protocol does not exist yet.
 

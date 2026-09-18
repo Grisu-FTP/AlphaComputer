@@ -172,7 +172,7 @@ async fn registration_refuses_bad_input_and_keeps_what_was_typed() {
     let cases = [
         ("username=ab&display=D&email=&password=a+good+long+password&confirm=a+good+long+password",
          "3-20 characters"),
-        ("username=Grisu&display=D&email=&password=short&confirm=short", "at least 8"),
+        ("username=Grisu&display=D&email=&password=&confirm=", "enter a password"),
         ("username=Grisu&display=D&email=&password=a+good+long+password&confirm=different",
          "do not match"),
         ("username=Grisu&display=D&email=nonsense&password=a+good+long+password&confirm=a+good+long+password",
@@ -193,13 +193,43 @@ async fn registration_refuses_bad_input_and_keeps_what_was_typed() {
     let (_, body, _) = site
         .post(
             "/register",
-            "username=Grisu&display=Grisu&email=a%40b.com&password=short&confirm=short",
+            "username=ab&display=Grisu&email=a%40b.com&password=hunter2&confirm=hunter2",
             None,
         )
         .await;
     assert!(body.contains(r#"value="Grisu""#));
     assert!(body.contains(r#"value="a@b.com""#));
-    assert!(!body.contains("short"), "a password must not be echoed into the page");
+    assert!(!body.contains("hunter2"), "a password must not be echoed into the page");
+}
+
+/// **There are no strength rules.** A password a checker would reject is a
+/// password this server accepts, and it works for signing in afterwards.
+#[tokio::test]
+async fn a_weak_password_is_accepted_and_works() {
+    let site = Site::new();
+    for (i, weak) in ["a", "1234", "password", "12345678"].iter().enumerate() {
+        let user = format!("User{i}");
+        let (status, body, token) = site
+            .post(
+                "/register",
+                &format!("username={user}&display=D&email=&password={weak}&confirm={weak}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{weak:?} refused: {body}");
+        assert!(token.is_some());
+
+        // And it signs in.
+        let (status, _, _) = site
+            .post("/login", &format!("username={user}&password={weak}"), None)
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{weak:?} would not sign in");
+    }
+
+    // The register form carries no minimum for the browser to enforce either.
+    let (_, body, _) = site.get("/register", None).await;
+    assert!(!body.contains("minlength=\"8\""), "no client-side minimum");
+    assert!(!body.contains("at least"), "no strength copy: {body}");
 }
 
 #[tokio::test]

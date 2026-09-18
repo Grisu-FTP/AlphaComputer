@@ -39,7 +39,7 @@ rather than implementing it.
 ## Tests
 
 ```sh
-cargo test              # 128, all of them fast
+cargo test              # 129, all of them fast
 cargo clippy --all-targets
 ```
 

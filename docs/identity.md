@@ -113,9 +113,11 @@ Argon2id, via the `argon2` crate's recommended parameters. Stored as a PHC strin
 (`$argon2id$v=19$m=...,t=...,p=...$salt$hash`), which carries its own salt and
 cost, so raising the cost later does not invalidate existing hashes.
 
-- **Length is the rule, not composition.** A floor of 8 characters, a cap of 256
-  so a request cannot make the server hash a megabyte, and a very small
-  blocklist. Forcing a digit and a symbol produces `Password1!` and buys nothing.
+- **There are no strength rules.** No minimum length, no composition
+  requirements, no blocklist. `a` is a password this server accepts. The only
+  bound is a 1024-character ceiling, which is a denial-of-service guard so that
+  a request cannot hand Argon2 an unbounded amount of data — not a policy anyone
+  is meant to meet. An empty password is still refused.
 - **Login spends the same time whether or not the account exists**
   (`password::verify_dummy`). An early return on an unknown username would make
   the form a username oracle, since a missing row answers instantly and a real
@@ -181,8 +183,14 @@ already open**, with no re-login — tested.
   closed registration needs no attestation and actually works.
 - **A compromised server.** It can lie about who anyone is. Nothing here is
   end-to-end between consoles.
-- **Online password guessing.** There is no rate limit on `/login` yet. Argon2
-  makes each attempt cost real memory and time, which is a speed bump rather than
-  an answer; a per-address throttle is the obvious next thing and is not built.
+- **Online password guessing.** There is no rate limit on `/login`, and no
+  strength rules, so a player who picks `1234` is guessable in four tries.
+  Argon2 makes each attempt cost real memory and time, which slows a remote
+  attacker but does not stop one. **This is a deliberate trade** — the audience
+  is a small community and being nagged about password strength was judged worse
+  than the risk — but it means a per-address throttle on `/login` is now the most
+  valuable thing still missing. An account is worth a display name and a session
+  list; it is not worth money, and it holds no world data, because this server
+  never sees one.
 - **Password recovery.** There is none, because nothing can send email yet. An
   account whose password is lost is an operator problem today.

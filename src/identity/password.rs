@@ -6,32 +6,32 @@
 //! -- which carries its own salt and parameters, so raising the cost later does
 //! not invalidate the hashes already stored.
 //!
-//! **Length is the rule, not composition.** Forcing a digit and a symbol pushes
-//! people towards `Password1!` and buys nothing; a floor on length and a cap to
-//! stop someone hashing a megabyte is what actually helps.
+//! **There are no strength rules.** No minimum length, no composition
+//! requirements, no blocklist -- any password a person is willing to type is
+//! accepted, and only an empty one is refused. The single remaining bound is
+//! [`MAX_LEN`], which is a denial-of-service guard rather than a policy: nobody
+//! types it, and it exists so a request cannot hand Argon2 an unbounded amount
+//! of data to hash.
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 
-/// Short enough not to be cruel on a 3DS-adjacent audience, long enough to be
-/// worth hashing. NIST's guidance is a floor of 8 with no composition rules.
-pub const MIN_LEN: usize = 8;
-
-/// A cap so that a request cannot make the server hash an arbitrary amount of
-/// data. Argon2 itself would accept far more; this is a denial-of-service bound,
-/// not a cryptographic one.
-pub const MAX_LEN: usize = 256;
+/// A ceiling so that a request cannot make the server hash an arbitrary amount
+/// of data. Argon2 itself would accept far more.
+///
+/// **This is not a rule a player is meant to meet** -- it is four times longer
+/// than the longest passphrase anyone types, and it is here so the hash input is
+/// bounded by something other than the HTTP body limit.
+pub const MAX_LEN: usize = 1024;
 
 pub const MAX_EMAIL_LEN: usize = 254;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PasswordError {
-    #[error("a password must be at least {MIN_LEN} characters")]
-    TooShort,
+    #[error("please enter a password")]
+    Empty,
     #[error("a password may be at most {MAX_LEN} characters")]
     TooLong,
-    #[error("that password is too common — please pick another")]
-    TooCommon,
     #[error("the two passwords do not match")]
     Mismatch,
     #[error("the password could not be hashed")]
@@ -46,31 +46,18 @@ pub enum EmailError {
     TooLong,
 }
 
-/// A deliberately tiny blocklist. **This is not a security control** -- a real
-/// one needs a breach corpus of millions, which is not worth shipping for a
-/// server this size. It catches the handful of passwords that would otherwise
-/// show up several times in the same small community.
-const COMMON: &[&str] = &[
-    "password", "password1", "password123", "12345678", "123456789", "1234567890",
-    "qwertyuiop", "minecraft", "alphacomputer", "letmein1", "iloveyou", "administrator",
-    "abc12345", "11111111", "00000000", "trustno1", "sunshine", "princess",
-];
-
 /// Checks a password before it is hashed.
+///
+/// **Only two things are refused**: nothing at all, and something longer than
+/// [`MAX_LEN`]. A password is not judged on its strength -- see the module
+/// header for why, and `docs/identity.md` for what that costs.
 pub fn validate(password: &str) -> Result<(), PasswordError> {
-    // Counted in characters, because that is what a person typed; the byte cap
-    // is enforced by MAX_LEN being small enough that no encoding explodes past
-    // what Argon2 will take.
-    let len = password.chars().count();
-    if len < MIN_LEN {
-        return Err(PasswordError::TooShort);
+    if password.is_empty() {
+        return Err(PasswordError::Empty);
     }
-    if len > MAX_LEN {
+    // Counted in characters, because that is what a person typed.
+    if password.chars().count() > MAX_LEN {
         return Err(PasswordError::TooLong);
-    }
-    let folded = password.to_ascii_lowercase();
-    if COMMON.contains(&folded.as_str()) {
-        return Err(PasswordError::TooCommon);
     }
     Ok(())
 }
@@ -79,8 +66,8 @@ pub fn validate(password: &str) -> Result<(), PasswordError> {
 /// cannot hash something it forgot to validate.
 pub fn prepare(password: &str, confirm: &str) -> Result<String, PasswordError> {
     validate(password)?;
-    // Compared after validation so a mismatch on a too-short password reports
-    // the more useful of the two problems.
+    // Compared after validation so a mismatch on an empty password reports the
+    // more useful of the two problems.
     if password != confirm {
         return Err(PasswordError::Mismatch);
     }
@@ -185,32 +172,34 @@ mod tests {
         assert!(!verify("anything", "$argon2id$v=19$broken"));
     }
 
+    /// The whole policy: anything but nothing, up to the safety ceiling.
     #[test]
-    fn length_rules_are_enforced() {
-        assert_eq!(validate("short"), Err(PasswordError::TooShort));
-        assert_eq!(validate(&"x".repeat(MIN_LEN - 1)), Err(PasswordError::TooShort));
-        assert_eq!(validate(&"x".repeat(MIN_LEN)), Ok(()));
+    fn any_non_empty_password_is_accepted() {
+        assert_eq!(validate(""), Err(PasswordError::Empty));
+        for ok in ["a", "1", " ", "short", "password", "12345678", "correct horse"] {
+            assert_eq!(validate(ok), Ok(()), "{ok:?} should be accepted");
+        }
         assert_eq!(validate(&"x".repeat(MAX_LEN)), Ok(()));
         assert_eq!(validate(&"x".repeat(MAX_LEN + 1)), Err(PasswordError::TooLong));
     }
 
-    /// Length is counted in characters, not bytes, so a short non-ASCII
-    /// password is not accidentally accepted or rejected on its encoding.
+    /// A one-character password must still hash and verify like any other.
     #[test]
-    fn length_counts_characters_not_bytes() {
-        // Seven emoji: 28 bytes, but seven characters, so too short.
-        assert_eq!(validate(&"😀".repeat(7)), Err(PasswordError::TooShort));
-        assert_eq!(validate(&"😀".repeat(8)), Ok(()));
+    fn a_short_password_still_round_trips() {
+        let stored = prepare("a", "a").unwrap();
+        assert!(stored.starts_with("$argon2id$"));
+        assert!(verify("a", &stored));
+        assert!(!verify("b", &stored));
+        assert!(!verify("", &stored));
     }
 
+    /// The ceiling counts characters, not bytes, so a multi-byte password is not
+    /// rejected on its encoding.
     #[test]
-    fn the_obvious_passwords_are_refused() {
-        assert_eq!(validate("password"), Err(PasswordError::TooCommon));
-        assert_eq!(validate("PASSWORD"), Err(PasswordError::TooCommon));
-        assert_eq!(validate("Minecraft"), Err(PasswordError::TooCommon));
-        assert_eq!(validate("12345678"), Err(PasswordError::TooCommon));
-        // But something merely containing one is fine.
-        assert_eq!(validate("my password is long"), Ok(()));
+    fn the_ceiling_counts_characters_not_bytes() {
+        // MAX_LEN emoji is four times MAX_LEN bytes, and is still accepted.
+        assert_eq!(validate(&"😀".repeat(MAX_LEN)), Ok(()));
+        assert_eq!(validate(&"😀".repeat(MAX_LEN + 1)), Err(PasswordError::TooLong));
     }
 
     #[test]
@@ -219,8 +208,8 @@ mod tests {
             prepare("a good long password", "a different one"),
             Err(PasswordError::Mismatch)
         );
-        // A bad password reports its own fault, not the mismatch.
-        assert_eq!(prepare("short", "nope"), Err(PasswordError::TooShort));
+        // An empty password reports its own fault, not the mismatch.
+        assert_eq!(prepare("", "nope"), Err(PasswordError::Empty));
         let stored = prepare("a good long password", "a good long password").unwrap();
         assert!(verify("a good long password", &stored));
     }
