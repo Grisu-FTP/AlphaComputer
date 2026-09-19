@@ -317,6 +317,10 @@ pub enum ServerMsg {
         /// if the identity is ever disputed.
         first_claim: bool,
         key_fingerprint: String,
+        /// The TCP port world sharing listens on, on the same host the console
+        /// reached this one at; 0 when this server does not share worlds.
+        /// Protocol 3. See `docs/transfer.md`.
+        transfer_port: u16,
     },
     AuthFail {
         reason: String,
@@ -371,13 +375,21 @@ impl ServerMsg {
                 w.bytes(nonce).addr(*reflexive);
                 w
             }
-            ServerMsg::AuthOk { token, display_name, account_handle, first_claim, key_fingerprint } => {
+            ServerMsg::AuthOk {
+                token,
+                display_name,
+                account_handle,
+                first_claim,
+                key_fingerprint,
+                transfer_port,
+            } => {
                 let mut w = Writer::open(MsgId::AuthOk as u8);
                 w.bytes(token)
                     .string(display_name, MAX_NAME)
                     .opt_string(account_handle.as_deref(), MAX_NAME)
                     .bool(*first_claim)
-                    .string(key_fingerprint, 32);
+                    .string(key_fingerprint, 32)
+                    .u16(*transfer_port);
                 w
             }
             ServerMsg::AuthFail { reason } => {
@@ -460,6 +472,7 @@ impl ServerMsg {
                 account_handle: r.opt_string(MAX_NAME)?,
                 first_claim: r.bool()?,
                 key_fingerprint: r.string(32)?,
+                transfer_port: r.u16()?,
             },
             MsgId::AuthFail => ServerMsg::AuthFail { reason: r.string(MAX_REASON)? },
             MsgId::KeepaliveAck => ServerMsg::KeepaliveAck { reflexive: r.addr()? },
@@ -562,6 +575,7 @@ mod tests {
                 account_handle: Some("grisu".into()),
                 first_claim: true,
                 key_fingerprint: "abcd-ef01-2345-6789".into(),
+                transfer_port: 7719,
             },
             ServerMsg::AuthFail { reason: "already bound to a different key".into() },
             ServerMsg::KeepaliveAck { reflexive: addr("[2001:db8::5]:9000") },

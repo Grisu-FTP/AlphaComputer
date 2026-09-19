@@ -20,7 +20,7 @@ pub const MAX_HANDLE_LEN: usize = 20;
 
 /// A display name is decoration and may collide freely. The cap is a database
 /// and a bottom-screen constraint, not a uniqueness one.
-pub const MAX_DISPLAY_NAME_LEN: usize = 32;
+pub const MAX_DISPLAY_NAME_LEN: usize = 24;
 
 /// How many platform identities one account may hold. Generous enough for
 /// every console a person owns, bounded so a single account cannot be used to
@@ -150,7 +150,10 @@ pub fn clean_display_name(raw: &str) -> Result<String, AccountError> {
         .trim()
         .chars()
         .take(MAX_DISPLAY_NAME_LEN)
-        .collect();
+        .collect::<String>()
+        // Again, because the cut can land just after a space.
+        .trim_end()
+        .to_string();
     if cleaned.is_empty() {
         return Err(AccountError::DisplayNameLength);
     }
@@ -377,6 +380,10 @@ mod tests {
             MAX_DISPLAY_NAME_LEN
         );
         assert_eq!(clean_display_name("   "), Err(AccountError::DisplayNameLength));
+        assert_eq!(
+            clean_display_name("Grisu the Builder of an End City").unwrap(),
+            "Grisu the Builder of an"
+        );
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! **Nothing here carries world data.** The largest message is a session list.
 //! Once two consoles are introduced they talk to each other, and this server
 //! stops being in the path -- unless a relay was needed, which is a different
-//! socket and a different module.
+//! socket and a different module. A shared world is the same: its own TCP port,
+//! in `transfer`.
 
 pub mod codec;
 pub mod msg;
@@ -22,8 +23,10 @@ pub use msg::{ClientMsg, ServerMsg, MsgId};
 /// the same rule `link::kProtocol` follows on the console side.
 ///
 /// 2 added `Unlink`/`Unlinked`, so that a console can leave an account from the
-/// console that is on it rather than only from the website.
-pub const PROTOCOL: u16 = 2;
+/// console that is on it rather than only from the website. 3 added
+/// `transfer_port` to `AuthOk`, so a console learns where world sharing is --
+/// and that it is off -- from the server it logged in to rather than guessing.
+pub const PROTOCOL: u16 = 3;
 
 /// Every datagram starts with this, so a stray packet on the port is dropped
 /// without being parsed. Four bytes: "ACMP".

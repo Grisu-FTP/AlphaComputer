@@ -195,7 +195,8 @@ already open**, with no re-login — tested.
   is a small community and being nagged about password strength was judged worse
   than the risk — but it means a per-address throttle on `/login` is now the most
   valuable thing still missing. An account is worth a display name and a session
-  list; it is not worth money, and it holds no world data, because this server
-  never sees one.
+  list; it is not worth money, and it holds no world data. A world shared on the
+  transfer port belongs to the console's login rather than the account, and is
+  gone when that login is.
 - **Password recovery.** There is none, because nothing can send email yet. An
   account whose password is lost is an operator problem today.

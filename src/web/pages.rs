@@ -97,6 +97,9 @@ pub fn home(totals: &Totals, sessions_open: usize, relays_open: usize) -> String
 <tr><th>Relays in use now</th><td class="num">{relays_open}</td></tr>
 <tr><th>Consoles known</th><td class="num">{}</td></tr>
 <tr><th>Accounts</th><td class="num">{}</td></tr>
+<tr><th>Worlds hosted online</th><td class="num">{}</td></tr>
+<tr><th>Sessions connected</th><td class="num">{total_links}</td></tr>
+<tr><th>Worlds transferred</th><td class="num">{}</td></tr>
 <tr><th>Connections made directly</th><td class="num">{direct_pct}</td></tr>
 </table></div>
 <h2>Getting started</h2>
@@ -106,7 +109,7 @@ every console you own.</p>
 <p class="tag">You do not need an account to play. A console works on its own and
 shows up under its friend-list name; an account is what makes several consoles
 one player.</p>"#,
-        totals.identities, totals.accounts
+        totals.identities, totals.accounts, totals.worlds_hosted, totals.worlds_transferred
     )
 }
 
@@ -162,7 +165,7 @@ Link the consoles afterwards.</p>
        autocapitalize="none" spellcheck="false" required minlength="{min}" maxlength="{max}">
 
 <label for="display" style="margin-top:12px">Display name &mdash; what other players see</label>
-<input id="display" name="display" value="{d}" autocomplete="nickname" required maxlength="32">
+<input id="display" name="display" value="{d}" autocomplete="nickname" required maxlength="{dmax}">
 
 <label for="email" style="margin-top:12px">Email &mdash; optional</label>
 <input id="email" name="email" type="email" value="{e}" autocomplete="email" maxlength="254">
@@ -181,6 +184,7 @@ password recovery has somewhere to go when it is built. Leave it blank if you
 would rather not.</p>"#,
         min = crate::identity::account::MIN_HANDLE_LEN,
         max = crate::identity::account::MAX_HANDLE_LEN,
+        dmax = MAX_DISPLAY_NAME_LEN,
         u = escape(username),
         d = escape(display),
         e = escape(email),
@@ -426,10 +430,20 @@ mod tests {
         let html = home(&Totals::default(), 0, 0);
         assert!(html.contains("—"));
         let busy = home(
-            &Totals { identities: 4, accounts: 2, direct_links: 3, relayed_links: 1 },
+            &Totals {
+                identities: 4,
+                accounts: 2,
+                direct_links: 3,
+                relayed_links: 1,
+                worlds_hosted: 7,
+                worlds_transferred: 5,
+            },
             2,
             1,
         );
         assert!(busy.contains("75%"), "{busy}");
+        assert!(busy.contains(r#"Sessions connected</th><td class="num">4<"#), "{busy}");
+        assert!(busy.contains(r#"Worlds hosted online</th><td class="num">7<"#), "{busy}");
+        assert!(busy.contains(r#"Worlds transferred</th><td class="num">5<"#), "{busy}");
     }
 }

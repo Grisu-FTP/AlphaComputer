@@ -9,13 +9,15 @@
 //!
 //!     cargo run --example wire_vectors > ../3DAlpha/tests/ac_wire_vectors.hpp
 //!
-//! Re-run it whenever `wire::PROTOCOL` moves.
+//! Re-run it whenever `wire::PROTOCOL` or `transfer::frame::TRANSFER_PROTOCOL`
+//! moves.
 
 use std::net::SocketAddr;
 
 use alphacomputer::wire::msg::{
     Candidate, CandidateKind, ClientMsg, ServerMsg, SessionInfo, TOKEN_LEN,
 };
+use alphacomputer::transfer::frame::{self, kind, Request, MAGIC, TRANSFER_PROTOCOL};
 use alphacomputer::wire::PROTOCOL;
 
 fn addr(s: &str) -> SocketAddr {
@@ -29,6 +31,14 @@ fn bytes(name: &str, encoded: &[u8]) {
         println!("    {},", row.join(", "));
     }
     println!("}};");
+}
+
+/// One transfer-port frame as it crosses: kind, `u32` length, payload.
+fn transfer_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
 }
 
 fn main() {
@@ -129,6 +139,7 @@ fn main() {
                 account_handle: Some("Grisu".into()),
                 first_claim: false,
                 key_fingerprint: "abcd-ef01-2345-6789".into(),
+                transfer_port: 7719,
             },
         ),
         (
@@ -139,6 +150,7 @@ fn main() {
                 account_handle: None,
                 first_claim: true,
                 key_fingerprint: "0f1e-2d3c-4b5a-6978".into(),
+                transfer_port: 0,
             },
         ),
         (
@@ -209,6 +221,49 @@ fn main() {
     println!("// What the server sends. The C++ decoder must read these back.");
     for (name, msg) in &server {
         bytes(name, &msg.encode().unwrap());
+    }
+
+    println!();
+    println!("// The transfer port (docs/transfer.md), which is versioned on its own.");
+    println!("inline constexpr mc::u16 kAcwtVectorProtocol = {TRANSFER_PROTOCOL};");
+    println!();
+    let mut opening = MAGIC.to_vec();
+    opening.extend_from_slice(&TRANSFER_PROTOCOL.to_be_bytes());
+    println!("// What a console sends first on every connection, then one request.");
+    bytes("kAcwtOpening", &opening);
+    let requests = [
+        ("kAcwtUpload", Request::Upload { token, world_name: "New World".into() }),
+        ("kAcwtDownload", Request::Download { token, code: "K7QX2M".into() }),
+        ("kAcwtStop", Request::Stop { token }),
+    ];
+    for (name, request) in &requests {
+        let (kind, payload) = request.encode();
+        bytes(name, &transfer_frame(kind, &payload));
+    }
+    bytes("kAcwtDataUp", &transfer_frame(kind::DATA, &[1, 2, 3]));
+    bytes("kAcwtEndUp", &transfer_frame(kind::END, &frame::u64_payload(3)));
+    println!();
+    println!("// What the server answers with, frame by frame.");
+    let replies: Vec<(&str, Vec<u8>)> = vec![
+        ("kAcwtCode", transfer_frame(kind::CODE, &frame::string_payload("K7QX2M", frame::MAX_CODE))),
+        (
+            "kAcwtFound",
+            transfer_frame(kind::FOUND, &frame::string_payload("New World", frame::MAX_WORLD_NAME)),
+        ),
+        ("kAcwtData", transfer_frame(kind::DATA, &[9, 8, 7, 6])),
+        ("kAcwtEnd", transfer_frame(kind::END, &frame::u64_payload(0x0102_0304_0506_0708))),
+        ("kAcwtStored", transfer_frame(kind::STORED, &frame::u64_payload(4096))),
+        ("kAcwtStopped", transfer_frame(kind::STOPPED, &[])),
+        (
+            "kAcwtError",
+            transfer_frame(
+                kind::ERROR,
+                &frame::string_payload("no world is being shared with that code", frame::MAX_REASON),
+            ),
+        ),
+    ];
+    for (name, encoded) in &replies {
+        bytes(name, encoded);
     }
 
     println!();

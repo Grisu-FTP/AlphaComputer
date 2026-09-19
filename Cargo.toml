@@ -8,7 +8,7 @@ publish = false
 repository = "https://github.com/Grisu-FTP/AlphaComputer"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["trace"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }

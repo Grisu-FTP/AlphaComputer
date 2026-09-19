@@ -25,13 +25,23 @@ struct Migration {
 
 /// In order. The runner applies every entry above the database's current
 /// version, each in its own transaction.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("../migrations/0001_initial.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../migrations/0002_worlds_sent.sql"),
+    },
+    Migration {
+        version: 3,
+        sql: include_str!("../migrations/0003_display_name_24.sql"),
+    },
+];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Applies whatever is missing.
 ///
@@ -133,7 +143,9 @@ fn adopt_unversioned(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS web_session_expiry ON web_session(expires_at);",
     )?;
 
-    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+    // v1, not `SCHEMA_VERSION`: what this brings a file up to is the initial
+    // schema, and every migration after it still has to run.
+    tx.execute_batch("PRAGMA user_version = 1")?;
     tx.commit()?;
     tracing::info!("adopted a database that predates schema versioning");
     Ok(())
@@ -521,7 +533,9 @@ impl Db {
                    (SELECT COUNT(*) FROM identity),
                    (SELECT COUNT(*) FROM account),
                    (SELECT COALESCE(SUM(direct_links), 0) FROM play_stats),
-                   (SELECT COALESCE(SUM(relayed_links), 0) FROM play_stats)",
+                   (SELECT COALESCE(SUM(relayed_links), 0) FROM play_stats),
+                   (SELECT COALESCE(SUM(sessions_hosted), 0) FROM play_stats),
+                   (SELECT COALESCE(SUM(worlds_sent), 0) FROM play_stats)",
                 [],
                 |row| {
                     Ok(Totals {
@@ -529,6 +543,8 @@ impl Db {
                         accounts: row.get(1)?,
                         direct_links: row.get(2)?,
                         relayed_links: row.get(3)?,
+                        worlds_hosted: row.get(4)?,
+                        worlds_transferred: row.get(5)?,
                     })
                 },
             )
@@ -559,6 +575,7 @@ pub enum StatColumn {
     DirectLinks,
     RelayedLinks,
     SecondsOnline,
+    WorldsSent,
 }
 
 impl StatColumn {
@@ -569,6 +586,7 @@ impl StatColumn {
             StatColumn::DirectLinks => "direct_links",
             StatColumn::RelayedLinks => "relayed_links",
             StatColumn::SecondsOnline => "seconds_online",
+            StatColumn::WorldsSent => "worlds_sent",
         }
     }
 }
@@ -588,6 +606,11 @@ pub struct Totals {
     pub accounts: i64,
     pub direct_links: i64,
     pub relayed_links: i64,
+    /// Every `HostSession` that opened, ever. A count of times a world was put
+    /// online, not of worlds stored here -- this server never holds one.
+    pub worlds_hosted: i64,
+    /// As reported by the sending console; see `migrations/0002_worlds_sent.sql`.
+    pub worlds_transferred: i64,
 }
 
 fn count_linked(conn: &Connection, account: AccountId) -> Result<usize> {
@@ -809,6 +832,7 @@ mod tests {
         db.bump_stat(&who, StatColumn::SessionsHosted, 1).unwrap();
         db.bump_stat(&who, StatColumn::DirectLinks, 3).unwrap();
         db.bump_stat(&who, StatColumn::RelayedLinks, 1).unwrap();
+        db.bump_stat(&who, StatColumn::WorldsSent, 2).unwrap();
 
         let stats = db.stats_for(&who).unwrap();
         assert_eq!(stats.sessions_hosted, 1);
@@ -818,6 +842,8 @@ mod tests {
         assert_eq!(totals.identities, 1);
         assert_eq!(totals.direct_links, 3);
         assert_eq!(totals.relayed_links, 1);
+        assert_eq!(totals.worlds_hosted, 1);
+        assert_eq!(totals.worlds_transferred, 2);
     }
 
     /// Registration needs no console at all -- that is the whole point of the
@@ -1068,6 +1094,9 @@ CREATE TABLE IF NOT EXISTS play_stats (
             .unwrap()
             .is_some());
         db.set_email(account.id, Some("a@b.com")).unwrap();
+
+        // Adoption stamps v1 and the later migrations still run on top of it.
+        assert_eq!(db.totals().unwrap().worlds_transferred, 0);
     }
 
     /// Opening the same file twice must not try to migrate it again.
@@ -1079,6 +1108,28 @@ CREATE TABLE IF NOT EXISTS play_stats (
             assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
             assert!(db.account_by_handle("grisu").unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn a_display_name_stored_under_the_old_cap_is_cut_to_the_new_one() {
+        let (_handle, path) = legacy_file();
+        // The 24th character is a space, so the cut has something to trim.
+        let long = "Grisu the Builder of an End City";
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE account SET display_name = ?1 WHERE handle_folded = 'grisu'",
+            params![long],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        let account = db.account_by_handle("grisu").unwrap().unwrap();
+        assert_eq!(account.display_name, "Grisu the Builder of an");
+        assert_eq!(
+            account.display_name,
+            crate::identity::account::clean_display_name(long).unwrap()
+        );
     }
 
     #[test]

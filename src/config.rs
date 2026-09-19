@@ -28,6 +28,20 @@ pub struct Config {
     /// Public address consoles should send relay traffic to. Needed when the
     /// server is behind its own NAT and cannot infer it.
     pub relay_public_addr: Option<SocketAddr>,
+    /// Set false to turn world sharing off; the transfer port is then not bound.
+    pub transfer_enabled: bool,
+    /// The world-sharing port, TCP. Must be reachable from the internet.
+    pub transfer_addr: SocketAddr,
+    /// Where shared worlds are kept while they are shared. **Emptied of this
+    /// server's own files at startup**, and never of anything else.
+    pub transfer_dir: String,
+    /// How many worlds may be shared at once. With `max_transfer_bytes`, this
+    /// is the disk budget.
+    pub max_transfers: usize,
+    /// The largest compressed world a console may upload.
+    pub max_transfer_bytes: u64,
+    /// How many consoles may download one world at the same time.
+    pub max_downloads_per_transfer: usize,
 }
 
 impl Default for Config {
@@ -41,6 +55,12 @@ impl Default for Config {
             max_relays: 64,
             relay_enabled: true,
             relay_public_addr: None,
+            transfer_enabled: true,
+            transfer_addr: "0.0.0.0:7719".parse().expect("valid"),
+            transfer_dir: "transfers".into(),
+            max_transfers: 32,
+            max_transfer_bytes: 256 << 20,
+            max_downloads_per_transfer: 8,
         }
     }
 }

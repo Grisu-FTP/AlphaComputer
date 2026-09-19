@@ -9,8 +9,9 @@ for the 3DS, and whatever follows it.
 
 **It does not simulate a world.** No chunk, block or entity is ever parsed here.
 Consoles run the game; this process tells them where to find each other, holds a
-directory of open sessions, and forwards bytes for the pairs that cannot be
-introduced any other way. That is the whole job.
+directory of open sessions, forwards bytes for the pairs that cannot be
+introduced any other way, and keeps a shared world for as long as its owner is
+online without ever opening it. That is the whole job.
 
 ## What it does
 
@@ -19,6 +20,7 @@ introduced any other way. That is the whole job.
 | **Rendezvous** | Reports each console's public address and introduces two of them at the same instant, so their NATs open for each other. |
 | **Directory** | Open sessions, browsable, with a six-character join code. |
 | **Relay** | For connections a hole punch cannot make — symmetric and carrier-grade NAT. Bounded, blind, and a last resort. |
+| **World sharing** | One console uploads a compressed world and gets a code; others download it with the code, even mid-upload. Deleted when the owner goes offline. Blind, like the relay. |
 | **Identity** | One player across platforms, with cross-play collisions made structurally impossible. |
 | **Website** | Stats, and the account settings where several consoles become one player. |
 
@@ -85,8 +87,8 @@ Arch packaging is in [`packaging/`](packaging) — `cd packaging && makepkg -si`
 installs the binary, a hardened systemd unit and a default config. Full
 instructions in [docs/deployment.md](docs/deployment.md).
 
-You open **two UDP ports on this server, once**. Players open nothing. That is the
-trade.
+You open **two UDP ports and one TCP port on this server, once**. Players open
+nothing. That is the trade.
 
 ## Layout
 
@@ -96,6 +98,7 @@ src/wire/       the console protocol: bounds-checked codec and message set
 src/rendezvous/ the control plane and the punch coordinator
 src/relay/      the blind forwarder and its budgets
 src/directory/  open sessions and join codes
+src/transfer/   world sharing: the TCP port, the store, the framing
 src/web/        link codes, pages, routes
 src/db.rs       SQLite, one file
 ```
@@ -107,15 +110,19 @@ src/db.rs       SQLite, one file
 - [docs/nat-traversal.md](docs/nat-traversal.md) — the three tiers and how the
   choice between them is made
 - [docs/protocol.md](docs/protocol.md) — the wire format
+- [docs/transfer.md](docs/transfer.md) — world sharing: its port, its format,
+  when a world is deleted
 - [docs/deployment.md](docs/deployment.md) — Arch, systemd, ports, backups
 
 ## State
 
-**131 tests pass. Nothing has run against a real console.** Every claim here about
+**155 tests pass. Nothing has run against a real console.** Every claim here about
 the 3DS side is read off devkitPro headers on the development machine and cited
-where it is made; the client half of this protocol does not exist yet.
+where it is made. The client half is 3DAlpha's, and has run against this server
+from that repository's host harness -- sessions, the relay and world sharing --
+but not yet from a console.
 
-The number worth watching once it does is the direct-connection percentage on the
+The number worth watching once one does is the direct-connection percentage on the
 front page. If it is high, the punch strategy works and the relay is nearly free.
 If it is low, the relay is quietly paying for everything.
 

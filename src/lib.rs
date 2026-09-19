@@ -4,5 +4,6 @@ pub mod directory;
 pub mod identity;
 pub mod relay;
 pub mod rendezvous;
+pub mod transfer;
 pub mod web;
 pub mod wire;

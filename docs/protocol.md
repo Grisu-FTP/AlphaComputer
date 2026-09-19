@@ -4,6 +4,8 @@ Big-endian. One message per UDP datagram; UDP already delivers a whole frame or
 none, so framing is the transport's job. Every datagram begins `ACMP`.
 
 **Nothing here carries world data.** The largest message is a session list.
+Sharing a world is a separate TCP port with its own format — see
+[transfer.md](transfer.md).
 
 ## Rules the decoder follows
 
@@ -25,9 +27,13 @@ C -> S  0x01 Hello      u16 protocol, string identity, [32] public_key
 S -> C  0x02 Challenge  [32] nonce, addr reflexive
 C -> S  0x03 Auth       [64] signature, opt<string> platform_name
 S -> C  0x04 AuthOk     [16] token, string display_name, opt<string> handle,
-                        bool first_claim, string key_fingerprint
+                        bool first_claim, string key_fingerprint, u16 transfer_port
         0x05 AuthFail   string reason
 ```
+
+`transfer_port` is protocol 3: the TCP port world sharing listens on, on the
+host the console reached this one at, or 0 when `transfer_enabled` is false.
+See [transfer.md](transfer.md).
 
 The signature covers `AUTH_DOMAIN || len(identity) || identity || nonce`. See
 [identity.md](identity.md).

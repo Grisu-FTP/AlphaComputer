@@ -52,6 +52,9 @@ pub struct Rendezvous {
     pub relay: Relay,
     relay_public: Option<SocketAddr>,
     relay_enabled: bool,
+    /// What `AuthOk` tells a console about world sharing. 0 until
+    /// `set_transfer_port` says otherwise, which is "this server does not".
+    transfer_port: u16,
     peers: HashMap<[u8; TOKEN_LEN], Peer>,
     /// Keyed by the address the Hello came from -- there is no token yet.
     challenges: HashMap<SocketAddr, (Challenge, PublicKey, Instant)>,
@@ -72,6 +75,7 @@ impl Rendezvous {
             relay: Relay::new(max_relays),
             relay_public,
             relay_enabled,
+            transfer_port: 0,
             peers: HashMap::new(),
             challenges: HashMap::new(),
             attempts: HashMap::new(),
@@ -80,6 +84,19 @@ impl Rendezvous {
 
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    /// The port `AuthOk` advertises for world sharing; 0 for none. A setter
+    /// rather than a constructor argument because only a server that bound the
+    /// transfer port has one to give.
+    pub fn set_transfer_port(&mut self, port: u16) {
+        self.transfer_port = port;
+    }
+
+    /// Who a login token belongs to, for the transfer port, which takes the
+    /// same token rather than a login of its own.
+    pub fn identity_for(&self, token: &[u8; TOKEN_LEN]) -> Option<PlatformId> {
+        self.peers.get(token).map(|p| p.identity.clone())
     }
 
     fn peer(&self, token: &[u8; TOKEN_LEN]) -> Option<&Peer> {
@@ -228,6 +245,11 @@ impl Rendezvous {
         let display = resolve_display_name(&login.identity, login.account.as_ref());
         let mut token = [0u8; TOKEN_LEN];
         rand::thread_rng().fill_bytes(&mut token);
+        // **A login supersedes the one before it.** The introduction finds a
+        // host by identity, and a stale entry from a console that left the
+        // online menu and came back would otherwise be found as often as the
+        // live one -- its PunchNow sent to a socket that no longer exists.
+        self.peers.retain(|_, p| p.identity != challenge.identity);
         self.peers.insert(
             token,
             Peer {
@@ -249,6 +271,7 @@ impl Rendezvous {
                 account_handle: login.account.map(|a| a.handle.as_str().to_string()),
                 first_claim,
                 key_fingerprint: key.fingerprint(),
+                transfer_port: self.transfer_port,
             },
         }]
     }
@@ -478,29 +501,42 @@ impl Rendezvous {
 
     /// The punch failed -- almost always symmetric or carrier-grade NAT on one
     /// side. Allocate a relay and tell both ends where to send.
+    ///
+    /// **When there is no relay to give, the guests are told so.** They are
+    /// waiting on a link that is not coming, and silence here left a console on
+    /// "Connecting..." until its own timeout blamed the server.
     fn fall_back_to_relay(&mut self, session_id: u64, now: Instant) -> Vec<Outgoing> {
-        if !self.relay_enabled {
-            tracing::info!(session_id, "punch failed and relaying is off");
-            return Vec::new();
-        }
         let Some(session) = self.directory.get(session_id).cloned() else {
             return Vec::new();
         };
-        let (relay_addr, host_token, guest_token) = match self.relay.allocate(session_id, now) {
-            Ok((alloc, host, guest)) => {
-                let _ = alloc;
-                let addr = match self.relay_public {
-                    Some(addr) => addr,
-                    None => {
-                        tracing::error!("relay_public_addr is not configured");
-                        return Vec::new();
-                    }
-                };
-                (addr, host, guest)
-            }
+        let guests: Vec<SocketAddr> = self
+            .peers
+            .values()
+            .filter(|p| p.joined == Some(session_id))
+            .map(|p| p.addr)
+            .collect();
+        let refuse = |reason: &str| -> Vec<Outgoing> {
+            guests
+                .iter()
+                .map(|&to| Outgoing { to, msg: ServerMsg::Error { reason: reason.into() } })
+                .collect()
+        };
+
+        if !self.relay_enabled {
+            tracing::info!(session_id, "punch failed and relaying is off");
+            return refuse("could not reach the host, and this server does not relay");
+        }
+        // Checked before allocating, so a server missing it does not fill its
+        // relay table with allocations nobody was told about.
+        let Some(relay_addr) = self.relay_public else {
+            tracing::error!("relay_public_addr is not configured");
+            return refuse("could not reach the host, and this server's relay is not set up");
+        };
+        let (host_token, guest_token) = match self.relay.allocate(session_id, now) {
+            Ok((_, host, guest)) => (host, guest),
             Err(e) => {
                 tracing::warn!(session_id, error = %e, "cannot relay");
-                return Vec::new();
+                return refuse("could not reach the host, and the relay is full");
             }
         };
 
@@ -509,12 +545,6 @@ impl Rendezvous {
             .values()
             .find(|p| p.identity == session.host)
             .map(|p| p.addr);
-        let guests: Vec<SocketAddr> = self
-            .peers
-            .values()
-            .filter(|p| p.joined == Some(session_id))
-            .map(|p| p.addr)
-            .collect();
 
         let _ = self.db.bump_stat(&session.host, StatColumn::RelayedLinks, 1);
         tracing::info!(session_id, "falling back to the relay");

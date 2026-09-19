@@ -11,6 +11,7 @@ Restart=on-failure
 RestartSec=5
 
 # The database lives here and it is the only thing that must survive a restart.
+# Shared worlds live under it too, in transfers/, and are cleared at startup.
 StateDirectory=alphacomputer
 WorkingDirectory=/var/lib/alphacomputer
 
@@ -28,7 +29,7 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-# UDP for both sockets, TCP for the website.
+# UDP for control and relay, TCP for the website and world sharing.
 RestrictAddressFamilies=AF_INET AF_INET6
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM

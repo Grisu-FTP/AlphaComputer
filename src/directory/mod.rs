@@ -15,7 +15,7 @@ use crate::identity::platform_id::PlatformId;
 
 /// An alphabet with no character pairs a player can confuse on a 3DS screen:
 /// no `O`/`0`, no `I`/`1`, no `U` (which reads as `V` in the game's font).
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTVWXYZ23456789";
+pub(crate) const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTVWXYZ23456789";
 
 pub const JOIN_CODE_LEN: usize = 6;
 

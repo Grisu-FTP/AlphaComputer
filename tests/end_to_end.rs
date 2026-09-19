@@ -252,6 +252,146 @@ fn a_failed_punch_falls_back_to_the_relay_and_bytes_cross() {
     let _ = Side::Host;
 }
 
+/// A server whose relay has no public address used to answer the failed punch
+/// with nothing, leaving the guest on "Connecting..." until its own timeout
+/// said the server had not answered.
+#[test]
+fn a_failed_punch_with_no_relay_to_give_tells_the_guest() {
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(db, 64, 8, true, None);
+    let mut host = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    let mut guest = Console::new(0x2222_2222, "203.0.113.20:60000", "Steve", 2);
+    host.log_in(&mut server, now);
+    guest.log_in(&mut server, now);
+
+    let open = ClientMsg::HostSession {
+        token: host.token,
+        world_name: "W".into(),
+        game: "3ds".into(),
+        max_players: 4,
+        locked: true,
+        local_addr: None,
+    }
+    .encode()
+    .unwrap();
+    let ServerMsg::SessionOpened { session_id, join_code } =
+        server.handle(host.addr, &open, now)[0].msg.clone()
+    else {
+        panic!("expected SessionOpened");
+    };
+    let join = ClientMsg::JoinRequest {
+        token: guest.token,
+        join_code: Some(join_code),
+        session_id: 0,
+        local_addr: None,
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(server.handle(guest.addr, &join, now).len(), 2, "both are told to punch");
+
+    let mut settled = Vec::new();
+    for (addr, token) in [(host.addr, host.token), (guest.addr, guest.token)] {
+        let report = ClientMsg::PunchResult { token, session_id, connected: false }
+            .encode()
+            .unwrap();
+        settled.extend(server.handle(addr, &report, now));
+    }
+    assert_eq!(settled.len(), 1, "only the guest is waiting on the link");
+    assert_eq!(settled[0].to, guest.addr);
+    assert!(
+        matches!(&settled[0].msg, ServerMsg::Error { reason } if reason.contains("relay")),
+        "expected an Error naming the relay, got {:?}",
+        settled[0].msg
+    );
+    assert_eq!(server.relay.len(), 0, "no allocation is left behind for nobody");
+}
+
+/// A host that logged in twice -- left the online menu and came back -- must
+/// be introduced at the address it is on now, not the one it left behind.
+#[test]
+fn a_host_that_logged_in_again_is_introduced_at_its_new_address() {
+    let now = Instant::now();
+    let mut server = server();
+    let mut host = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    let mut guest = Console::new(0x2222_2222, "203.0.113.20:60000", "Steve", 2);
+    host.log_in(&mut server, now);
+    host.addr = "198.51.100.10:50001".parse().unwrap();
+    host.log_in(&mut server, now);
+    guest.log_in(&mut server, now);
+    assert_eq!(server.peer_count(), 2, "the first login is gone");
+
+    let open = ClientMsg::HostSession {
+        token: host.token,
+        world_name: "W".into(),
+        game: "3ds".into(),
+        max_players: 4,
+        locked: true,
+        local_addr: None,
+    }
+    .encode()
+    .unwrap();
+    let ServerMsg::SessionOpened { join_code, .. } = server.handle(host.addr, &open, now)[0].msg.clone()
+    else {
+        panic!("expected SessionOpened");
+    };
+    let join = ClientMsg::JoinRequest {
+        token: guest.token,
+        join_code: Some(join_code),
+        session_id: 0,
+        local_addr: None,
+    }
+    .encode()
+    .unwrap();
+    let out = server.handle(guest.addr, &join, now);
+    let mut to: Vec<SocketAddr> = out.iter().map(|o| o.to).collect();
+    to.sort();
+    let mut want = vec![host.addr, guest.addr];
+    want.sort();
+    assert_eq!(to, want);
+}
+
+/// Protocol 3: a console learns where world sharing is from its login, and
+/// learns that it is off rather than finding a closed port.
+#[test]
+fn the_login_says_where_world_sharing_is_and_whether_there_is_any() {
+    let now = Instant::now();
+    let mut server = server();
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    let port_of = |server: &mut Rendezvous, console: &mut Console| {
+        console.log_in(server, now);
+        let hello = ClientMsg::Hello {
+            protocol: PROTOCOL,
+            identity: console.identity.canonical(),
+            public_key: *console.signing.verifying_key().as_bytes(),
+        }
+        .encode()
+        .unwrap();
+        let ServerMsg::Challenge { nonce, .. } = server.handle(console.addr, &hello, now)[0].msg
+        else {
+            panic!("expected a challenge");
+        };
+        let challenge = Challenge {
+            identity: console.identity.clone(),
+            nonce,
+            issued_at: std::time::SystemTime::now(),
+        };
+        let auth = ClientMsg::Auth {
+            signature: console.signing.sign(&challenge.signing_payload()).to_bytes(),
+            platform_name: None,
+        }
+        .encode()
+        .unwrap();
+        match server.handle(console.addr, &auth, now)[0].msg {
+            ServerMsg::AuthOk { transfer_port, .. } => transfer_port,
+            ref other => panic!("expected AuthOk, got {other:?}"),
+        }
+    };
+    assert_eq!(port_of(&mut server, &mut console), 0, "no transfer port bound, none given");
+    server.set_transfer_port(7719);
+    assert_eq!(port_of(&mut server, &mut console), 7719);
+}
+
 /// The security property the whole identity design rests on.
 #[test]
 fn a_forged_friend_code_does_not_get_you_someone_elses_identity() {

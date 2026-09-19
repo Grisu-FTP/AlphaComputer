@@ -1,10 +1,11 @@
-//! AlphaComputer: three sockets and a database.
+//! AlphaComputer: four sockets and a database.
 //!
 //! **What this process does:** introduces consoles to each other, keeps a
 //! directory of open sessions, relays for the pairs that cannot be introduced,
-//! and serves a small website. **What it does not do:** simulate a world. No
-//! chunk, block or entity is ever parsed here -- relayed bytes are forwarded
-//! without being looked at.
+//! holds a shared world for as long as its owner is online, and serves a small
+//! website. **What it does not do:** simulate a world. No chunk, block or entity
+//! is ever parsed here -- relayed bytes are forwarded without being looked at,
+//! and a shared world is stored and sent back out the same way.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use alphacomputer::config::Config;
 use alphacomputer::db::Db;
 use alphacomputer::relay::Action;
 use alphacomputer::rendezvous::server::Rendezvous;
+use alphacomputer::transfer::{self, Limits, Service, Store};
 use alphacomputer::web::routes::{router, WebState};
 use alphacomputer::wire::MAX_DATAGRAM;
 
@@ -79,10 +81,38 @@ async fn main() -> Result<()> {
         Arc::clone(&relay_socket),
         Arc::clone(&rendezvous),
     ));
+    let transfers = if config.transfer_enabled {
+        let store = Store::open(
+            &config.transfer_dir,
+            Limits {
+                max_transfers: config.max_transfers,
+                max_bytes: config.max_transfer_bytes,
+                max_downloads: config.max_downloads_per_transfer,
+            },
+        )?;
+        let service = Arc::new(Service {
+            store,
+            rendezvous: Arc::clone(&rendezvous),
+            db: Arc::clone(&db),
+        });
+        let listener = tokio::net::TcpListener::bind(config.transfer_addr)
+            .await
+            .with_context(|| format!("binding the transfer port {}", config.transfer_addr))?;
+        tracing::info!(addr = %config.transfer_addr, "world sharing listening");
+        // **Advertised only once it is bound**, and as the port it really got,
+        // so a console is never sent to a port nothing is listening on.
+        let port = listener.local_addr().context("the transfer port's address")?.port();
+        rendezvous.lock().expect("rendezvous mutex poisoned").set_transfer_port(port);
+        Some((tokio::spawn(transfer::serve(listener, Arc::clone(&service))), service))
+    } else {
+        None
+    };
+
     let sweep_task = tokio::spawn(sweep_loop(
         Arc::clone(&control),
         Arc::clone(&rendezvous),
         Arc::clone(&db),
+        transfers.as_ref().map(|(_, service)| Arc::clone(service)),
     ));
 
     let app = router(WebState {
@@ -107,6 +137,9 @@ async fn main() -> Result<()> {
     relay_task.abort();
     sweep_task.abort();
     web_task.abort();
+    if let Some((task, _)) = transfers {
+        task.abort();
+    }
     Ok(())
 }
 
@@ -174,6 +207,7 @@ async fn sweep_loop(
     socket: Arc<UdpSocket>,
     rendezvous: Arc<Mutex<Rendezvous>>,
     db: Arc<Db>,
+    transfers: Option<Arc<Service>>,
 ) {
     let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
     let mut since_db_sweep = Duration::ZERO;
@@ -184,6 +218,11 @@ async fn sweep_loop(
             r.sweep(Instant::now())
         };
         send_all(&socket, out).await;
+        // After the rendezvous sweep, so a console it just forgot loses its
+        // shared world on this tick rather than the next.
+        if let Some(transfers) = &transfers {
+            transfers.sweep();
+        }
 
         since_db_sweep += SWEEP_INTERVAL;
         if since_db_sweep >= Duration::from_secs(300) {

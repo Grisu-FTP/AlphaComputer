@@ -23,3 +23,17 @@ relay_enabled = true
 # REQUIRED when relay_enabled. The address consoles should send relay traffic to
 # — what they can actually reach, not the bind address.
 # relay_public_addr = "203.0.113.10:7718"
+
+# World sharing, over TCP. Must be reachable from the internet, and not behind
+# the website's proxy -- it is not HTTP. Set false to turn sharing off.
+transfer_enabled = true
+transfer_addr = "0.0.0.0:7719"
+
+# Shared worlds live here while they are shared. Files this server wrote are
+# cleared at startup; nothing else in the directory is touched.
+transfer_dir = "/var/lib/alphacomputer/transfers"
+
+# The disk budget is max_transfers * max_transfer_bytes.
+max_transfers = 32
+max_transfer_bytes = 268435456
+max_downloads_per_transfer = 8

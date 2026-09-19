@@ -32,6 +32,9 @@ max_sessions    = 512
 max_relays      = 64
 relay_enabled   = true
 
+transfer_addr   = "0.0.0.0:7719"
+transfer_dir    = "/var/lib/alphacomputer/transfers"
+
 # REQUIRED if relay_enabled. Consoles are told to send relay traffic here, so it
 # must be the address they can actually reach — not the bind address.
 relay_public_addr = "203.0.113.10:7718"
@@ -62,14 +65,24 @@ open nothing.
 |---|---|---|
 | 7717 | UDP | control plane — must be reachable from the internet |
 | 7718 | UDP | relay — must be reachable from the internet |
+| 7719 | TCP | world sharing — must be reachable from the internet |
 | 8080 | TCP | website — bind to localhost and reverse-proxy |
 
 ```sh
 # nftables
-nft add rule inet filter input udp dport {7717, 7718} accept
+nft add rule inet filter input 'udp dport { 7717, 7718 } accept'
+nft add rule inet filter input 'tcp dport 7719 accept'
 ```
 
 ## TLS and the website
+
+**Do not put the transfer port behind the proxy.** It is not HTTP, and the
+console speaks it directly.
+
+**Consoles are told the transfer port, not the address.** `AuthOk` carries the
+port `transfer_addr` bound, and the console connects to it on the host it logged
+in to. So a NAT in front of the server must forward that same port number; a
+mapping that changes the number leaves consoles connecting to the wrong one.
 
 The site binds to `127.0.0.1` by default and expects a reverse proxy. The session
 cookie is `HttpOnly; SameSite=Lax` but **not `Secure`**, so that a LAN deployment
@@ -106,6 +119,15 @@ are not open, because an empty hash never verifies.
 **Never edit a migration that has shipped.** Add another. `CREATE TABLE IF NOT
 EXISTS` is not a migration and will silently skip a table that already exists.
 
+## Shared worlds
+
+Kept as files in `transfer_dir` while they are shared, deleted when their owner
+goes offline, and **cleared at startup** — only files this server names
+(`<32 hex>.acwt`), so pointing it at the wrong directory does not cost anything
+else. They are never backed up and need not be. The disk they can take is at
+most `max_transfers × max_transfer_bytes`, 8 GiB by default. Set
+`transfer_enabled = false` to turn sharing off and leave the port closed.
+
 ## Backups
 
 One SQLite file. `sqlite3 alphacomputer.db ".backup out.db"` while running — do
@@ -120,3 +142,6 @@ Control traffic is one small datagram per console per 10 s. The relay is the onl
 part that scales with players: budget for `max_relays` concurrent pairs at
 whatever the port's bitrate turns out to be. Watch the direct-connection
 percentage on the front page — if it drops, relay load rises with it.
+
+World sharing is the other thing that moves real bytes: every download is the
+whole world again. `max_downloads_per_transfer` is its dial.
