@@ -12,7 +12,9 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use alphacomputer::db::Db;
 use alphacomputer::identity::auth::{Challenge, AUTH_DOMAIN};
-use alphacomputer::identity::platform_id::{friend_code_for, Platform, PlatformId};
+use alphacomputer::identity::platform_id::{
+    friend_code_for, principal_id_string, wii_u_user_id, Platform, PlatformId,
+};
 use alphacomputer::relay::{Action, Side};
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::wire::msg::{ClientMsg, ServerMsg, TOKEN_LEN};
@@ -30,12 +32,40 @@ struct Console {
 impl Console {
     fn new(principal: u32, addr: &str, name: &str, seed: u8) -> Self {
         let code = format!("{:012}", friend_code_for(principal));
+        Self::with_identity(PlatformId::new(Platform::Ctr, &code).unwrap(), addr, name, seed)
+    }
+
+    /// A Wii U user, for AlphaU. Its identity is the bare
+    /// `nn::act::PrincipalId` rather than a friend code -- see
+    /// `identity/platform_id.rs`.
+    fn wii_u(principal: u32, addr: &str, name: &str, seed: u8) -> Self {
+        let id = PlatformId::new(Platform::Cafe, &principal_id_string(principal)).unwrap();
+        Self::with_identity(id, addr, name, seed)
+    }
+
+    /// A Wii U user slot with no NNID, which has no principal ID to take.
+    fn wii_u_local(tag: u8, addr: &str, name: &str, seed: u8) -> Self {
+        let id = PlatformId::new(Platform::Cafe, &wii_u_user_id(&[tag; 16])).unwrap();
+        Self::with_identity(id, addr, name, seed)
+    }
+
+    fn with_identity(identity: PlatformId, addr: &str, name: &str, seed: u8) -> Self {
         Self {
-            identity: PlatformId::new(Platform::Ctr, &code).unwrap(),
+            identity,
             signing: SigningKey::from_bytes(&[seed; 32]),
             addr: addr.parse().unwrap(),
             token: [0; TOKEN_LEN],
             name: name.into(),
+        }
+    }
+
+    /// One "I am still playing" ping, and what the server said it was worth.
+    fn still_playing(&self, server: &mut Rendezvous, now: Instant) -> (u16, u32) {
+        let msg = ClientMsg::StillPlaying { token: self.token }.encode().unwrap();
+        let out = server.handle(self.addr, &msg, now);
+        match &out[0].msg {
+            ServerMsg::PlaytimeAck { credited_s, total_s } => (*credited_s, *total_s),
+            other => panic!("expected PlaytimeAck, got {other:?}"),
         }
     }
 
@@ -609,4 +639,538 @@ fn a_console_can_leave_its_account_from_the_console() {
         ServerMsg::Error { reason } => assert!(reason.contains("not linked"), "{reason}"),
         other => panic!("expected an error, got {other:?}"),
     }
+}
+
+// ------------------------------------------------------------------ pc login
+
+/// **The whole point of `pc`: no key, no challenge, one message.** The
+/// account's password is the credential, checked exactly as the website
+/// checks it, and a good password authenticates straight through.
+#[test]
+fn a_pc_login_authenticates_with_a_password_not_a_key() {
+    use alphacomputer::identity::account::Handle;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    db.register_account(
+        &Handle::new("Grisu").unwrap(),
+        "Grisu the Builder",
+        &alphacomputer::identity::password::hash("a good long password").unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
+    let hello = ClientMsg::HelloPassword {
+        protocol: PROTOCOL,
+        handle: "Grisu".into(),
+        password: "a good long password".into(),
+    }
+    .encode()
+    .unwrap();
+    let out = server.handle(addr, &hello, now);
+    assert_eq!(out.len(), 1, "one message logs a pc build in");
+    let ServerMsg::AuthOk {
+        token,
+        display_name,
+        account_handle,
+        first_claim,
+        key_fingerprint,
+        ..
+    } = &out[0].msg
+    else {
+        panic!("expected AuthOk, got {:?}", out[0].msg);
+    };
+    assert_eq!(display_name, "Grisu the Builder");
+    assert_eq!(account_handle.as_deref(), Some("Grisu"));
+    assert!(first_claim, "the first login from this build claims the pc identity");
+    assert_eq!(*key_fingerprint, None, "a pc login has no key to fingerprint");
+
+    // The token works exactly like a console's, for the rest of the protocol.
+    let keepalive = ClientMsg::Keepalive { token: *token }.encode().unwrap();
+    let out = server.handle(addr, &keepalive, now);
+    assert!(matches!(out[0].msg, ServerMsg::KeepaliveAck { .. }));
+}
+
+/// **The same time is spent whether or not the account exists**, exactly as
+/// the website's login does it -- `Db::verify_password_login` is the same
+/// function either way. A wrong password or a wrong username get the one
+/// generic message, with no key exchange for either to probe.
+#[test]
+fn a_wrong_pc_password_is_refused_without_a_key_exchange() {
+    use alphacomputer::identity::account::Handle;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+    db.register_account(
+        &Handle::new("Grisu").unwrap(),
+        "Grisu",
+        &alphacomputer::identity::password::hash("a good long password").unwrap(),
+        None,
+    )
+    .unwrap();
+    let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
+
+    for (handle, password) in [("Grisu", "wrong password"), ("nobody", "a good long password")] {
+        let hello = ClientMsg::HelloPassword {
+            protocol: PROTOCOL,
+            handle: handle.into(),
+            password: password.into(),
+        }
+        .encode()
+        .unwrap();
+        let out = server.handle(addr, &hello, now);
+        match &out[0].msg {
+            ServerMsg::AuthFail { reason } => assert!(reason.contains("do not match"), "{reason}"),
+            other => panic!("expected AuthFail for {handle:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(server.peer_count(), 0, "neither attempt logged anyone in");
+}
+
+/// A `pc` identity is already its account -- there is no separate console
+/// binding for a link code to prove possession of, or for `Unlink` to remove.
+#[test]
+fn a_pc_login_has_no_link_code_or_unlink() {
+    use alphacomputer::identity::account::Handle;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+    db.register_account(
+        &Handle::new("Grisu").unwrap(),
+        "Grisu",
+        &alphacomputer::identity::password::hash("a good long password").unwrap(),
+        None,
+    )
+    .unwrap();
+    let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
+    let hello = ClientMsg::HelloPassword {
+        protocol: PROTOCOL,
+        handle: "Grisu".into(),
+        password: "a good long password".into(),
+    }
+    .encode()
+    .unwrap();
+    let ServerMsg::AuthOk { token, .. } = &server.handle(addr, &hello, now)[0].msg else {
+        panic!("login should have succeeded");
+    };
+    let token = *token;
+
+    for msg in [ClientMsg::RequestLinkCode { token }, ClientMsg::Unlink { token }] {
+        let out = server.handle(addr, &msg.encode().unwrap(), now);
+        assert!(
+            matches!(out[0].msg, ServerMsg::Error { .. }),
+            "{msg:?} should be refused for a pc login, got {:?}",
+            out[0].msg
+        );
+    }
+}
+
+// ------------------------------------------------------------------ playtime
+
+/// **The property the whole design rests on.** A console says "I am still
+/// playing" and nothing else; the server decides what that is worth from its
+/// own clock. So a console that sends the ping a thousand times in the same
+/// instant is credited exactly what one console sitting there quietly would
+/// have been -- the seconds that actually passed, and not one more.
+#[test]
+fn pinging_faster_does_not_buy_a_single_second() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut honest = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    let mut greedy = Console::new(0x2222_2222, "203.0.113.20:60000", "Steve", 2);
+    honest.log_in(&mut server, now);
+    greedy.log_in(&mut server, now);
+
+    // Ten minutes of play. The honest console pings every eight seconds; the
+    // greedy one sends a hundred pings at each of the same moments.
+    let mut at = now;
+    honest.still_playing(&mut server, at);
+    greedy.still_playing(&mut server, at);
+    for _ in 0..75 {
+        at += Duration::from_secs(8);
+        honest.still_playing(&mut server, at);
+        for _ in 0..100 {
+            greedy.still_playing(&mut server, at);
+        }
+    }
+
+    // Past the stretch, so both remainders are written.
+    server.sweep(at + Duration::from_secs(90));
+
+    let honest_seconds = db.stats_for(&honest.identity).unwrap().seconds_online;
+    let greedy_seconds = db.stats_for(&greedy.identity).unwrap().seconds_online;
+    assert_eq!(honest_seconds, 600, "eight seconds, seventy-five times");
+    assert_eq!(greedy_seconds, honest_seconds, "spamming bought nothing");
+}
+
+/// The other half of the same rule: credit can never run ahead of the clock.
+/// A console that vanishes for an hour and comes back is not credited an hour,
+/// because it was not playing through it.
+#[test]
+fn a_console_that_was_away_is_not_credited_for_being_away() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+
+    // A minute of real play.
+    let mut at = now;
+    console.still_playing(&mut server, at);
+    for _ in 0..6 {
+        at += Duration::from_secs(10);
+        console.still_playing(&mut server, at);
+    }
+
+    // The lid closes for an hour. The sweep ends the stretch while it is shut.
+    at += Duration::from_secs(3600);
+    server.sweep(at);
+    // And the console is long gone by now, so it logs in again before playing.
+    console.log_in(&mut server, at);
+    let (credited, _) = console.still_playing(&mut server, at);
+    assert_eq!(credited, 0, "the first ping of a stretch is worth nothing");
+
+    at += Duration::from_secs(10);
+    console.still_playing(&mut server, at);
+    server.sweep(at + Duration::from_secs(90));
+
+    assert_eq!(
+        db.stats_for(&console.identity).unwrap().seconds_online,
+        70,
+        "sixty seconds played, then ten more -- never the hour in between"
+    );
+}
+
+/// The total a console is told is the player's, not the console's: two consoles
+/// on one account add up, and each is told the sum.
+#[test]
+fn playtime_adds_up_across_the_consoles_on_an_account() {
+    use alphacomputer::identity::account::Handle;
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut ctr = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    let mut wiiu = Console::wii_u(0x2222_2222, "198.51.100.11:50001", "Grisu", 2);
+    ctr.log_in(&mut server, now);
+    wiiu.log_in(&mut server, now);
+
+    let account = db
+        .register_account(
+            &Handle::new("Grisu").unwrap(),
+            "Grisu the Builder",
+            &alphacomputer::identity::password::hash("a good long password").unwrap(),
+            None,
+        )
+        .unwrap();
+    db.link_identity(&ctr.identity, account.id).unwrap();
+    db.link_identity(&wiiu.identity, account.id).unwrap();
+    // The account is only picked up at login, so both reconnect.
+    ctr.log_in(&mut server, now);
+    wiiu.log_in(&mut server, now);
+
+    let mut at = now;
+    ctr.still_playing(&mut server, at);
+    at += Duration::from_secs(20);
+    ctr.still_playing(&mut server, at);
+    server.sweep(at + Duration::from_secs(90));
+
+    // The Wii U logs in after that, so its total starts from what the 3DS
+    // played -- the number belongs to the player.
+    wiiu.log_in(&mut server, at);
+    let (_, total) = wiiu.still_playing(&mut server, at);
+    assert_eq!(total, 20, "the account's seconds, not this console's");
+
+    at += Duration::from_secs(30);
+    let (credited, total) = wiiu.still_playing(&mut server, at);
+    assert_eq!(credited, 30);
+    assert_eq!(total, 50);
+
+    // And the two consoles are counted apart, per platform.
+    assert_eq!(db.stats_for(&ctr.identity).unwrap().seconds_online, 20);
+    server.sweep(at + Duration::from_secs(90));
+    assert_eq!(db.stats_for(&wiiu.identity).unwrap().seconds_online, 30);
+    let by_platform = db.playtime_by_platform().unwrap();
+    assert_eq!(by_platform, vec![(Platform::Ctr, 20), (Platform::Cafe, 30)]);
+}
+
+/// Playing is not the same as being reachable. A console sitting in the online
+/// menu sends keepalives and is credited nothing.
+#[test]
+fn a_keepalive_is_not_playtime() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+
+    let mut at = now;
+    for _ in 0..30 {
+        at += Duration::from_secs(10);
+        let ka = ClientMsg::Keepalive { token: console.token }.encode().unwrap();
+        server.handle(console.addr, &ka, at);
+    }
+    server.sweep(at);
+    assert_eq!(db.stats_for(&console.identity).unwrap().seconds_online, 0);
+}
+
+/// Seconds a peer is still holding must not be lost when it goes. The flush
+/// threshold is a minute, so anything short of one lives only in memory until
+/// the sweep that drops the console writes it.
+#[test]
+fn seconds_still_in_memory_survive_the_console_timing_out() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+
+    let mut at = now;
+    console.still_playing(&mut server, at);
+    at += Duration::from_secs(15);
+    console.still_playing(&mut server, at);
+    // Below the flush threshold, so nothing has been written yet.
+    assert_eq!(db.stats_for(&console.identity).unwrap().seconds_online, 0);
+
+    server.sweep(at + Duration::from_secs(120));
+    assert_eq!(server.peer_count(), 0, "the console timed out");
+    assert_eq!(
+        db.stats_for(&console.identity).unwrap().seconds_online,
+        15,
+        "its last fifteen seconds were written on the way out"
+    );
+}
+
+/// A console logging in again replaces its old peer. The seconds that peer was
+/// holding belong to the player and must survive the replacement.
+#[test]
+fn logging_in_again_does_not_drop_the_seconds_the_old_login_held() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+
+    let mut at = now;
+    console.still_playing(&mut server, at);
+    at += Duration::from_secs(25);
+    console.still_playing(&mut server, at);
+
+    console.log_in(&mut server, at);
+    assert_eq!(db.stats_for(&console.identity).unwrap().seconds_online, 25);
+    // And the fresh login is told the total that includes them.
+    let (_, total) = console.still_playing(&mut server, at);
+    assert_eq!(total, 25);
+}
+
+// ------------------------------------------------------- the Wii U namespace
+
+/// AlphaU, meeting 3DAlpha. Two consoles carrying the **same principal ID** on
+/// different platforms are two players, and the punch introduces them normally
+/// -- this server does not know or care what either of them is running.
+#[test]
+fn a_wii_u_and_a_3ds_with_one_principal_id_are_two_players() {
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let principal = 0x0042_4242;
+    let mut ctr = Console::new(principal, "198.51.100.10:50000", "Grisu", 1);
+    let mut wiiu = Console::wii_u(principal, "203.0.113.20:60000", "Grisu", 2);
+    assert_eq!(ctr.identity.principal_id(), wiiu.identity.principal_id());
+    assert_ne!(ctr.identity, wiiu.identity);
+
+    // Each claims its own row, under its own key. Neither is refused, which is
+    // what the namespace is for.
+    assert!(ctr.log_in(&mut server, now).0, "the 3DS claims 3ds:");
+    assert!(wiiu.log_in(&mut server, now).0, "the Wii U claims wiiu:");
+    assert_eq!(server.peer_count(), 2);
+
+    // The Wii U hosts, tagged as its own port, and the 3DS finds it.
+    let open = ClientMsg::HostSession {
+        token: wiiu.token,
+        world_name: "Cafe World".into(),
+        game: "wiiu".into(),
+        max_players: 4,
+        locked: false,
+        local_addr: None,
+    }
+    .encode()
+    .unwrap();
+    let out = server.handle(wiiu.addr, &open, now);
+    let ServerMsg::SessionOpened { join_code, .. } = &out[0].msg else {
+        panic!("expected SessionOpened, got {:?}", out[0].msg);
+    };
+    let join_code = join_code.clone();
+
+    let list = ClientMsg::ListSessions { token: ctr.token, game: None }.encode().unwrap();
+    let out = server.handle(ctr.addr, &list, now);
+    let ServerMsg::SessionList { sessions } = &out[0].msg else {
+        panic!("expected a session list");
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].game, "wiiu", "a player sees what they are joining");
+
+    // Filtering by port is what a console that does not want cross-play sends.
+    let only_ctr = ClientMsg::ListSessions { token: ctr.token, game: Some("3ds".into()) }
+        .encode()
+        .unwrap();
+    let out = server.handle(ctr.addr, &only_ctr, now);
+    let ServerMsg::SessionList { sessions } = &out[0].msg else {
+        panic!("expected a session list");
+    };
+    assert!(sessions.is_empty(), "a 3DS-only browse does not show a Wii U world");
+
+    // And the introduction works across the two.
+    let join = ClientMsg::JoinRequest {
+        token: ctr.token,
+        join_code: Some(join_code),
+        session_id: 0,
+        local_addr: None,
+    }
+    .encode()
+    .unwrap();
+    let out = server.handle(ctr.addr, &join, now);
+    assert_eq!(out.len(), 2, "both ends are told to fire");
+    assert!(out.iter().all(|o| matches!(o.msg, ServerMsg::PunchNow { .. })));
+}
+
+/// A clean stop is not allowed to cost what a crash would. Anything a console
+/// is part-way through is written before the process goes.
+#[test]
+fn shutting_down_writes_the_seconds_still_in_memory() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+    console.still_playing(&mut server, now);
+    console.still_playing(&mut server, now + Duration::from_secs(40));
+    assert_eq!(db.stats_for(&console.identity).unwrap().seconds_online, 0);
+
+    server.flush_all_playtime();
+    assert_eq!(db.stats_for(&console.identity).unwrap().seconds_online, 30);
+    // Idempotent: a second call writes nothing twice.
+    server.flush_all_playtime();
+    assert_eq!(db.stats_for(&console.identity).unwrap().seconds_online, 30);
+}
+
+/// Pings do not arrive on whole seconds. Truncating each one and measuring the
+/// next from *now* would throw the remainder away every time -- at this cadence
+/// several percent of a player's hours. The mark moves by what was credited, so
+/// the fraction is carried rather than lost.
+#[test]
+fn the_fraction_of_a_second_between_pings_is_not_thrown_away() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+
+    // Two hundred pings 7.5 s apart: 1500 s of play, none of it on a whole
+    // second boundary. Truncating each would have credited 1400.
+    let mut at = now;
+    console.still_playing(&mut server, at);
+    for _ in 0..200 {
+        at += Duration::from_millis(7500);
+        console.still_playing(&mut server, at);
+    }
+    server.sweep(at + Duration::from_secs(90));
+
+    assert_eq!(db.stats_for(&console.identity).unwrap().seconds_online, 1500);
+}
+
+/// **Two people sharing a Wii U are two players**, which is the case that rules
+/// out one identity per console: each links the same physical Wii U to their
+/// own account, and their hours stay apart. A per-console identity would have
+/// let only the first of them link it, permanently.
+///
+/// The third user here has no NNID -- `nn::act::IsNetworkAccountEx` reports
+/// that, and NNIDs cannot be created any more -- so it comes in under the
+/// device-scoped shape and is a player like the others.
+#[test]
+fn several_users_on_one_wii_u_are_several_players() {
+    use alphacomputer::identity::account::Handle;
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    // One console, one address, three user slots.
+    let addr = "198.51.100.10:50000";
+    let mut brother = Console::wii_u(0x1111_1111, addr, "Grisu", 1);
+    let mut sister = Console::wii_u(0x2222_2222, addr, "Mia", 2);
+    let mut guest = Console::wii_u_local(0x33, addr, "Guest", 3);
+    assert!(brother.log_in(&mut server, now).0);
+    assert!(sister.log_in(&mut server, now).0);
+    assert!(guest.log_in(&mut server, now).0, "no NNID is still a player");
+    assert_eq!(guest.identity.principal_id(), None);
+
+    // Each links the same Wii U to their own account. Per console, the second
+    // of these would have been refused with "already linked".
+    for (console, handle) in [(&brother, "Grisu"), (&sister, "Mia"), (&guest, "Guest")] {
+        let account = db
+            .register_account(
+                &Handle::new(handle).unwrap(),
+                handle,
+                &alphacomputer::identity::password::hash("a good long password").unwrap(),
+                None,
+            )
+            .unwrap();
+        db.link_identity(&console.identity, account.id).unwrap();
+        assert_eq!(db.identities_for(account.id).unwrap().len(), 1);
+    }
+
+    // The three log in again to pick their accounts up, then play different
+    // amounts. The hours must not pool.
+    let mut at = now;
+    for console in [&mut brother, &mut sister, &mut guest] {
+        console.log_in(&mut server, at);
+        console.still_playing(&mut server, at);
+    }
+    at += Duration::from_secs(20);
+    brother.still_playing(&mut server, at);
+    sister.still_playing(&mut server, at);
+    at += Duration::from_secs(10);
+    brother.still_playing(&mut server, at);
+    server.sweep(at + Duration::from_secs(90));
+
+    assert_eq!(db.stats_for(&brother.identity).unwrap().seconds_online, 30);
+    assert_eq!(db.stats_for(&sister.identity).unwrap().seconds_online, 20);
+    assert_eq!(db.stats_for(&guest.identity).unwrap().seconds_online, 0);
+    // And the platform total is the console's three users added up, once.
+    assert_eq!(
+        db.playtime_by_platform().unwrap(),
+        vec![(Platform::Cafe, 50)]
+    );
 }

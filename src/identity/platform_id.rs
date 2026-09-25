@@ -13,20 +13,50 @@
 //! line noise. It does not, and cannot, reject a liar. The thing that actually
 //! establishes identity is the Ed25519 key bound to this ID on first claim --
 //! see [`crate::identity::auth`].
+//!
+//! **The Wii U has no friend code at all**, which is why its namespace is not
+//! simply the 3DS rule applied twice. Read off wut on this machine:
+//! `nn/act/client_cpp.h` declares `PrincipalId = uint32_t` and
+//! `nn::act::GetPrincipalId()`, `nn/fp/fp_cpp.h` declares
+//! `nn::fp::GetMyPrincipalId()` and keys the whole friends API on
+//! `nn::act::PrincipalId` -- and **nothing in wut converts one to a friend
+//! code**, because the Wii U shows people an NNID string
+//! (`nn::act::GetAccountId`, `AccountIdSize = 17`) rather than twelve digits.
+//! So `wiiu:` carries the bare principal ID and there is no check byte to
+//! verify. That costs nothing: the 3DS check byte never proved anything either.
+//!
+//! **A Wii U identity is a user, not a console**, and that is the API's own
+//! grain: nearly every `nn::act` getter has an `Ex(..., SlotNo slot)` twin
+//! (`GetPrincipalIdEx`, `GetMiiNameEx`, `GetPersistentIdEx`) alongside
+//! `GetNumOfAccounts()` and `IsSlotOccupied(slot)`. Per console rather than per
+//! user would mean two people sharing a Wii U could never both link it to their
+//! own account, and their hours would pool into one number.
+//!
+//! **But a slot can be occupied with no NNID** -- that is what
+//! `nn::act::IsNetworkAccountEx(slot)` is for -- and then there is no principal
+//! ID to read. That is a normal state, not a broken one: NNIDs cannot be
+//! created any more, so a Wii U user account made today has none. So `wiiu:`
+//! takes [two shapes](canonical_wii_u_id), told apart by their first character
+//! and unable to collide. Neither is a credential; as everywhere here, the
+//! Ed25519 key is the identity and the id is only its label.
 
 use std::fmt;
 use std::str::FromStr;
 
 /// Which console family an ID came from. **This is the half that makes
-/// cross-play safe**: `3ds:0001-2345-6789` and `wiiu:0001-2345-6789` are two
-/// different players who happen to share a number, and the namespace is part
-/// of the primary key rather than something a lookup has to remember to add.
+/// cross-play safe**: `3ds:000123456789` and `wiiu:0123456789` are two
+/// different players even when the same principal ID is inside both, and the
+/// namespace is part of the primary key rather than something a lookup has to
+/// remember to add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Platform {
     /// Nintendo 3DS. The ID is a 12-digit friend code.
     Ctr,
-    /// Wii U. Reserved: the port does not exist yet, but the namespace does,
-    /// so that adding it later cannot retroactively collide with a 3DS row.
+    /// Wii U, for AlphaU. One **user**, not one console: the ID is a 10-digit
+    /// `nn::act::PrincipalId`, or a device-scoped `u-...` for a slot that has
+    /// no NNID to take one from. Never a friend code -- see the module header.
+    /// The namespace existed before the port did, so adding it cannot
+    /// retroactively collide with a 3DS row.
     Cafe,
     /// A desktop build. The ID is an account handle, not a console number.
     Pc,
@@ -54,6 +84,26 @@ impl Platform {
     /// Every namespace, so that a migration or an admin page can enumerate
     /// them without a hand-maintained second list going stale.
     pub const ALL: [Platform; 3] = [Platform::Ctr, Platform::Cafe, Platform::Pc];
+
+    /// The console's name, for a page a person reads. The tag is the key and
+    /// stays the key; this is the label beside it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Platform::Ctr => "Nintendo 3DS",
+            Platform::Cafe => "Wii U",
+            Platform::Pc => "PC",
+        }
+    }
+
+    /// Which port plays here. Display only -- this server never branches on it,
+    /// because it does not know what any of them are doing.
+    pub const fn port_name(self) -> &'static str {
+        match self {
+            Platform::Ctr => "3DAlpha",
+            Platform::Cafe => "AlphaU",
+            Platform::Pc => "the desktop build",
+        }
+    }
 }
 
 impl fmt::Display for Platform {
@@ -70,6 +120,16 @@ pub enum IdError {
     UnknownPlatform(String),
     #[error("a 3DS friend code is 12 digits, got {0}")]
     FriendCodeLength(usize),
+    #[error("a Wii U principal ID is at most 10 digits, got {0}")]
+    PrincipalLength(usize),
+    #[error("a Wii U principal ID is decimal digits only")]
+    PrincipalNotNumeric,
+    #[error("principal ID {0} does not fit in the 32 bits nn::act::PrincipalId has")]
+    PrincipalOutOfRange(u64),
+    #[error(
+        "a Wii U user id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters"
+    )]
+    WiiUUserId,
     #[error("a 3DS friend code is decimal digits only")]
     FriendCodeNotNumeric,
     #[error("friend code checksum does not match its principal ID")]
@@ -94,7 +154,7 @@ pub const MAX_ID_LEN: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PlatformId {
     platform: Platform,
-    /// Canonical form: digits only for `3ds`, lowercase for `pc`.
+    /// Canonical form: 12 digits for `3ds`, 10 for `wiiu`, lowercase for `pc`.
     id: String,
 }
 
@@ -103,7 +163,8 @@ impl PlatformId {
     /// catches a mistyped code and *nothing else* -- see the module header.
     pub fn new(platform: Platform, raw: &str) -> Result<Self, IdError> {
         let id = match platform {
-            Platform::Ctr | Platform::Cafe => canonical_friend_code(raw)?,
+            Platform::Ctr => canonical_friend_code(raw)?,
+            Platform::Cafe => canonical_wii_u_id(raw)?,
             Platform::Pc => canonical_handle(raw)?,
         };
         Ok(Self { platform, id })
@@ -121,10 +182,15 @@ impl PlatformId {
     /// namespace whose IDs are not friend codes.
     pub fn principal_id(&self) -> Option<u32> {
         match self.platform {
-            Platform::Ctr | Platform::Cafe => {
+            // A friend code is `(check << 32) | principal`, so the low word is
+            // the ID; a Wii U ID is the principal on its own.
+            Platform::Ctr => {
                 let n: u64 = self.id.parse().ok()?;
                 Some((n & 0xFFFF_FFFF) as u32)
             }
+            // `None` for the device-scoped form, which has no principal ID
+            // behind it -- that is the whole reason it exists.
+            Platform::Cafe => self.id.parse().ok(),
             Platform::Pc => None,
         }
     }
@@ -136,13 +202,15 @@ impl PlatformId {
         format!("{}:{}", self.platform.tag(), self.id)
     }
 
-    /// `0001-2345-6789`, how Nintendo prints it. Display only; never a key.
+    /// `0001-2345-6789`, how Nintendo prints a 3DS friend code. Display only;
+    /// never a key. A Wii U principal ID is printed as itself -- the console
+    /// never shows one in groups, so neither does this.
     pub fn pretty(&self) -> String {
         match self.platform {
-            Platform::Ctr | Platform::Cafe => {
+            Platform::Ctr => {
                 format!("{}-{}-{}", &self.id[0..4], &self.id[4..8], &self.id[8..12])
             }
-            Platform::Pc => self.id.clone(),
+            Platform::Cafe | Platform::Pc => self.id.clone(),
         }
     }
 }
@@ -192,6 +260,74 @@ fn canonical_friend_code(raw: &str) -> Result<String, IdError> {
     Ok(digits)
 }
 
+/// A Wii U identity, in either of the two shapes `wiiu:` allows.
+///
+/// ```text
+/// wiiu:0123456789                        the slot's nn::act::PrincipalId
+/// wiiu:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40 a slot with no NNID to take one from
+/// ```
+///
+/// **They are told apart by the first character and cannot collide**: a
+/// principal ID is decimal digits and the other form always begins `u-`, which
+/// is not a digit. One namespace covers both, so a player who later links an
+/// NNID does not change namespace -- they change identity, which is honest,
+/// because the server has no way to know the two were the same person.
+///
+/// The principal ID is preferred where there is one: it is what `nn::fp` keys
+/// on, and it follows the person through a system transfer to another Wii U.
+/// The device-scoped form does not, and `docs/identity.md` says so.
+///
+/// **There is no checksum in either and none is missing.** wut exposes no
+/// friend-code conversion for the Wii U (see the module header), and the 3DS's
+/// check byte was only ever a typo guard anyway.
+fn canonical_wii_u_id(raw: &str) -> Result<String, IdError> {
+    // Folded before the shapes are told apart, so `U-ABCD` and `u-abcd` are one
+    // id. Digits are unaffected by folding, so this is safe for both paths.
+    let folded = raw.trim().to_ascii_lowercase();
+    if folded.is_empty() {
+        return Err(IdError::Empty);
+    }
+    // Checked before separators are stripped, or the prefix's own hyphen would
+    // be eaten and the id would fall through to the digits path.
+    match folded.strip_prefix(WII_U_USER_PREFIX) {
+        Some(hex) => {
+            if hex.len() != WII_U_USER_HEX || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(IdError::WiiUUserId);
+            }
+            Ok(folded)
+        }
+        None => canonical_principal_id(&folded),
+    }
+}
+
+/// `nn::act::GetPrincipalId()` printed as decimal digits, zero-padded to the
+/// width of `u32::MAX`. Shorter input is padded rather than refused, so an ID
+/// typed without its leading zeros still lands on the same row as the one the
+/// console sends.
+fn canonical_principal_id(raw: &str) -> Result<String, IdError> {
+    let digits: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '_'))
+        .collect();
+    if digits.is_empty() {
+        return Err(IdError::Empty);
+    }
+    if digits.len() > PRINCIPAL_DIGITS {
+        return Err(IdError::PrincipalLength(digits.len()));
+    }
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(IdError::PrincipalNotNumeric);
+    }
+    let value: u64 = digits.parse().map_err(|_| IdError::PrincipalNotNumeric)?;
+    // Ten digits hold more than `u32::MAX`, so the width check above is not the
+    // range check -- `nn::act::PrincipalId` is a `uint32_t`.
+    let principal = u32::try_from(value).map_err(|_| IdError::PrincipalOutOfRange(value))?;
+    if principal == 0 {
+        return Err(IdError::ZeroPrincipal);
+    }
+    Ok(principal_id_string(principal))
+}
+
 fn canonical_handle(raw: &str) -> Result<String, IdError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -226,6 +362,36 @@ pub fn friend_code_checksum(principal_id: u32) -> u8 {
 /// build it. Used by the tests and by the `pc` client's fixture data.
 pub fn friend_code_for(principal_id: u32) -> u64 {
     ((friend_code_checksum(principal_id) as u64) << 32) | principal_id as u64
+}
+
+/// How many digits a canonical `wiiu` ID has: the width of `u32::MAX`, so
+/// every principal ID is the same length and sorts as it reads.
+pub const PRINCIPAL_DIGITS: usize = 10;
+
+/// A principal ID in the canonical `wiiu` form. The counterpart of
+/// [`friend_code_for`] for a console that has no friend code.
+pub fn principal_id_string(principal_id: u32) -> String {
+    format!("{principal_id:0PRINCIPAL_DIGITS$}", PRINCIPAL_DIGITS = PRINCIPAL_DIGITS)
+}
+
+/// What a `wiiu` id starts with when it is device-scoped rather than a
+/// principal ID. Not a digit, which is what keeps the two shapes apart.
+pub const WII_U_USER_PREFIX: &str = "u-";
+
+/// How many hex characters follow [`WII_U_USER_PREFIX`]: 16 bytes.
+pub const WII_U_USER_HEX: usize = 32;
+
+/// The device-scoped `wiiu` id for a slot with no NNID.
+///
+/// **This server does not say where the 16 bytes come from** -- it validates a
+/// shape, and the derivation is AlphaU's. What it needs from them is what any
+/// identity here needs: stable for a given user on a given console, so a
+/// reinstall comes back to the same row, and not equal to any other user's.
+/// `nn::act::GetDeviceHash` (8 bytes, per console) hashed together with
+/// `nn::act::GetPersistentIdEx(slot)` (per user) is the obvious source and is
+/// what docs/identity.md suggests.
+pub fn wii_u_user_id(bytes: &[u8; WII_U_USER_HEX / 2]) -> String {
+    format!("{WII_U_USER_PREFIX}{}", hex::encode(bytes))
 }
 
 #[cfg(test)]
@@ -265,14 +431,129 @@ mod tests {
         );
     }
 
-    /// The whole point of the namespace.
+    /// The whole point of the namespace: one principal ID, two players.
     #[test]
-    fn the_same_number_on_two_consoles_is_two_players() {
-        let code = format!("{:012}", friend_code_for(0x0042_4242));
-        let ctr = PlatformId::new(Platform::Ctr, &code).unwrap();
-        let cafe = PlatformId::new(Platform::Cafe, &code).unwrap();
+    fn the_same_principal_on_two_consoles_is_two_players() {
+        let principal = 0x0042_4242;
+        let ctr = PlatformId::new(Platform::Ctr, &format!("{:012}", friend_code_for(principal)))
+            .unwrap();
+        let cafe = PlatformId::new(Platform::Cafe, &principal_id_string(principal)).unwrap();
+        assert_eq!(ctr.principal_id(), cafe.principal_id());
         assert_ne!(ctr, cafe);
         assert_ne!(ctr.canonical(), cafe.canonical());
+    }
+
+    /// The Wii U identity, as `nn::act::GetPrincipalId` hands it over: a bare
+    /// `uint32_t`, with no friend code to check.
+    /// Two people on one Wii U are two players. This is the case that rules
+    /// out a per-console identity: otherwise only one of them could ever link
+    /// the console to their own account, and their hours would pool.
+    #[test]
+    fn two_users_on_one_wii_u_are_two_players() {
+        let brother = PlatformId::new(Platform::Cafe, &principal_id_string(0x1111_1111)).unwrap();
+        let sister = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
+        assert_ne!(brother, sister);
+        assert_ne!(
+            crate::identity::account::disambiguator(&brother),
+            crate::identity::account::disambiguator(&sister),
+            "and they are told apart on screen"
+        );
+    }
+
+    #[test]
+    fn a_wii_u_identity_is_its_principal_id() {
+        for principal in [1u32, 1000, 0x1234_5678, u32::MAX] {
+            let id = PlatformId::new(Platform::Cafe, &principal_id_string(principal)).unwrap();
+            assert_eq!(id.principal_id(), Some(principal));
+            assert_eq!(id.id().len(), PRINCIPAL_DIGITS);
+            assert_eq!(id.canonical().parse::<PlatformId>().unwrap(), id);
+            assert_eq!(id.pretty(), id.id());
+        }
+    }
+
+    /// A Wii U slot with no NNID has no principal ID to take, which
+    /// `nn::act::IsNetworkAccountEx` exists to report. It gets the
+    /// device-scoped shape instead, and the two cannot be confused for each
+    /// other because one starts with a digit and the other does not.
+    #[test]
+    fn a_wii_u_user_without_an_nnid_still_gets_an_identity() {
+        let id = PlatformId::new(Platform::Cafe, &wii_u_user_id(&[0xAB; 16])).unwrap();
+        assert_eq!(id.platform(), Platform::Cafe);
+        assert_eq!(id.principal_id(), None, "there is no NNID behind it");
+        assert_eq!(id.id(), &format!("u-{}", "ab".repeat(16)));
+        assert_eq!(id.canonical().parse::<PlatformId>().unwrap(), id);
+        assert_eq!(id.pretty(), id.id());
+
+        // A user who later links an NNID is a different identity, and the two
+        // shapes never land on the same row.
+        let with_nnid =
+            PlatformId::new(Platform::Cafe, &principal_id_string(0x1234_5678)).unwrap();
+        assert_ne!(id, with_nnid);
+        assert_ne!(id.canonical(), with_nnid.canonical());
+
+        // Case and surrounding space are folded away, so one id is one row.
+        let shouted = format!("  U-{}  ", "AB".repeat(16));
+        assert_eq!(PlatformId::new(Platform::Cafe, &shouted).unwrap(), id);
+    }
+
+    /// The device-scoped shape is exact: a wrong width or a non-hex character
+    /// is refused rather than stored as whatever was sent.
+    #[test]
+    fn a_malformed_wii_u_user_id_is_refused() {
+        for bad in [
+            "u-",
+            "u-abc",
+            &format!("u-{}", "ab".repeat(17)),
+            &format!("u-{}", "zz".repeat(16)),
+            &format!("u-{}-{}", "ab".repeat(8), "ab".repeat(8)),
+        ] {
+            assert_eq!(
+                PlatformId::new(Platform::Cafe, bad),
+                Err(IdError::WiiUUserId),
+                "{bad} should be refused"
+            );
+        }
+        // A tag that is not the prefix falls through to the principal path and
+        // is reported as the number it is not, rather than as a bad user id.
+        assert_eq!(
+            PlatformId::new(Platform::Cafe, "x-abcd"),
+            Err(IdError::PrincipalNotNumeric)
+        );
+    }
+
+    /// A 3DS friend code carries a check byte above the principal ID, so it is
+    /// too wide to be a Wii U identity -- and must not be quietly truncated
+    /// into one, which would make two consoles share a row.
+    #[test]
+    fn a_friend_code_is_not_a_wii_u_identity() {
+        let code = format!("{:012}", friend_code_for(0x1234_5678));
+        assert_eq!(
+            PlatformId::new(Platform::Cafe, &code),
+            Err(IdError::PrincipalLength(12))
+        );
+        // Ten digits that overflow a `uint32_t` are refused on range, not width.
+        assert_eq!(
+            PlatformId::new(Platform::Cafe, "9999999999"),
+            Err(IdError::PrincipalOutOfRange(9_999_999_999))
+        );
+        assert_eq!(
+            PlatformId::new(Platform::Cafe, "0000000000"),
+            Err(IdError::ZeroPrincipal)
+        );
+        assert_eq!(
+            PlatformId::new(Platform::Cafe, "12345678ab"),
+            Err(IdError::PrincipalNotNumeric)
+        );
+    }
+
+    /// An ID typed without its leading zeros is the same row as the one the
+    /// console sends.
+    #[test]
+    fn a_short_principal_id_is_padded_not_refused() {
+        let typed = PlatformId::new(Platform::Cafe, "1234").unwrap();
+        let sent = PlatformId::new(Platform::Cafe, "0000001234").unwrap();
+        assert_eq!(typed, sent);
+        assert_eq!(typed.id(), "0000001234");
     }
 
     #[test]
@@ -299,6 +580,10 @@ mod tests {
             Err(IdError::FriendCodeNotNumeric)
         );
         assert_eq!("3ds:000000000000".parse::<PlatformId>(), Err(IdError::ZeroPrincipal));
+        assert_eq!(
+            "wiiu:000123456789".parse::<PlatformId>(),
+            Err(IdError::PrincipalLength(12))
+        );
         assert!("pc:has spaces".parse::<PlatformId>().is_err());
         assert!(format!("pc:{}", "x".repeat(MAX_ID_LEN + 1))
             .parse::<PlatformId>()
@@ -310,5 +595,16 @@ mod tests {
         for p in Platform::ALL {
             assert_eq!(Platform::from_tag(p.tag()), Some(p));
         }
+    }
+
+    /// Every namespace has a label and a port name, so a page that enumerates
+    /// `ALL` cannot reach one that renders blank.
+    #[test]
+    fn every_platform_has_something_to_call_itself() {
+        for p in Platform::ALL {
+            assert!(!p.label().is_empty(), "{p} has no label");
+            assert!(!p.port_name().is_empty(), "{p} has no port name");
+        }
+        assert_eq!(Platform::Cafe.port_name(), "AlphaU");
     }
 }

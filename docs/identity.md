@@ -70,11 +70,143 @@ a player has something to compare if an identity is ever disputed.
 The primary key is `(platform, platform_id)`, never the number alone.
 
 ```
-3ds:000123456789    and    wiiu:000123456789    are two different players
+3ds:000123456789    and    wiiu:0123456789    are two different players
 ```
 
 `Platform::ALL` enumerates the namespaces so a migration cannot miss one, and
-`the_same_number_on_two_consoles_is_two_players` is a test rather than a comment.
+`the_same_principal_on_two_consoles_is_two_players` is a test rather than a
+comment.
+
+### What a Wii U identity actually is
+
+**Not a friend code.** Checked against wut on this machine rather than assumed,
+the same way the 3DS facts above were:
+
+| Fact | Where | Consequence |
+|---|---|---|
+| `nn::act::PrincipalId` is a `uint32_t`, returned by `nn::act::GetPrincipalId()` | `wut/include/nn/act/client_cpp.h` | The Wii U has the same 32-bit principal ID space the 3DS does. |
+| `nn::fp` keys its whole friends API on `nn::act::PrincipalId` — `GetFriendList`, `GetFriendMii`, `GetMyPrincipalId` | `wut/include/nn/fp/fp_cpp.h` | The principal ID is the stable handle a Wii U port would use, exactly as the 3DS uses its own. |
+| **Nothing in wut converts a principal ID to a friend code.** What the Wii U shows a person is an NNID string — `nn::act::GetAccountId`, `AccountIdSize = 17` | `client_cpp.h` | There is no twelve-digit code to reproduce and no check byte to verify. |
+| `nn::act::GetMiiName(int16_t[MiiNameSize])`, `MiiNameSize = 11` | `client_cpp.h` | The Mii name is the `platform_name` — the same fallback display name a 3DS reports. |
+
+So a `wiiu:` id is the principal ID printed as ten decimal digits, the width of
+`u32::MAX`. **Nothing is lost by having no checksum**: the 3DS check byte was
+only ever a typo guard, and it is documented above as proving nothing. Identity
+on the Wii U is staked exactly as it is on the 3DS — an Ed25519 key bound on
+first claim, verified against a nonce on every login.
+
+Two things this buys, both tested:
+
+- A 3DS and a Wii U carrying **the same principal ID** each claim their own row
+  and neither is refused (`a_wii_u_and_a_3ds_with_one_principal_id_are_two_players`).
+- A 3DS friend code handed to the `wiiu:` namespace is refused on width rather
+  than silently truncated into a principal ID, which would have put two consoles
+  on one row (`a_friend_code_is_not_a_wii_u_identity`).
+
+The NNID string is deliberately *not* the identity. It is what a person reads,
+it is not what `nn::fp` is keyed on, and the friend-list name slot this server
+already has is where a name belongs.
+
+### A Wii U identity is a user, not a console
+
+The API says so itself. Nearly every `nn::act` getter has an
+`Ex(..., SlotNo slot)` twin — `GetPrincipalIdEx`, `GetMiiNameEx`,
+`GetAccountIdEx`, `GetPersistentIdEx` — beside `GetNumOfAccounts()`,
+`IsSlotOccupied(slot)` and `GetSlotNo()`. These things belong to a person.
+
+This is the **same grain as the 3DS**, which just cannot hold more than one
+user: a 3DS friend code wraps its NNID's principal ID, so on both platforms the
+number identifies the player.
+
+One identity per console would break three things, and the first is fatal:
+
+- **A console belongs to at most one account.** Two people sharing a Wii U
+  would mean only the first could ever link it — the second is locked out with
+  no route back. `several_users_on_one_wii_u_are_several_players` is the test.
+- Their hours would pool into one number, and "Plays on" would list a household
+  rather than a player.
+- There would be no right name to show, since `GetMiiNameEx(..., slot)` is per
+  user.
+
+### The slot with no NNID
+
+`nn::act::IsNetworkAccount()` and `IsNetworkAccountEx(slot)` exist because **an
+occupied slot need not have an NNID**, and then there is no principal ID to
+read. This is not an edge case going forward: NNIDs cannot be created any more,
+so a Wii U user account made today has none. Requiring one would lock out most
+new players of a port being written now.
+
+So `wiiu:` takes two shapes:
+
+```
+wiiu:0123456789                          the slot's nn::act::PrincipalId
+wiiu:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40  a slot with no NNID to take one from
+```
+
+**They cannot collide.** A principal ID is decimal digits; the other always
+begins `u-`, and `u` is not a digit. One namespace covers both, and the
+distinction is structural rather than something a lookup has to remember.
+
+The principal ID is preferred wherever there is one: it is what `nn::fp` is
+keyed on, and it follows the person through a system transfer to another Wii U.
+The device-scoped form does not — it is tied to the console it was minted on.
+
+**This server validates the shape and does not mint the bytes.** The derivation
+is AlphaU's; what it must satisfy is what every identity here must: stable for a
+given user on a given console, so a reinstall comes back to the same row, and
+never equal to another user's. `nn::act::GetDeviceHash` (8 bytes, per console)
+hashed with `GetPersistentIdEx(slot)` (per user, and present whether or not
+there is an NNID) is the obvious source.
+
+A player who later links an NNID becomes a *different* identity, with a
+different key and different hours. That is stated rather than worked around: the
+server has no way to know the two were the same person, and guessing would mean
+letting one identity claim another's history. Linking both to one account is the
+supported route, which is exactly what accounts are for.
+
+### `pc`: no key, a password every time
+
+The 3DS and the Wii U each have something to stake a key against: a friend
+code, a principal ID, a device -- some number the console reports about
+itself, on the first day, before anyone has proved anything about it. A
+desktop build has nothing of the kind. There is no console-unique value to
+read, no SD card to keep a private key on that the process itself does not
+also have full access to, and "the first key offered for this identity wins"
+is a TOFU model built for exactly the threat a desktop process does not
+narrow down at all -- anyone who can run the client can offer any key for any
+handle.
+
+So `pc:` does not stake a key. **The `pc` build's identity is its account's
+own handle**, and the account's password is checked fresh on *every* login,
+the same `verify_password_login` the website's sign-in form calls. This is
+not a weaker version of the console scheme; it is the scheme a password
+already is, applied to the one platform where a password is available to
+begin with -- a person types it, same as on the website, and there is
+nothing a modded client could report about itself that would be worth
+trusting more than that.
+
+Three consequences fall out of identity and account being the same thing here:
+
+- **No link code.** A link code exists to prove possession of a console that
+  has no password of its own; a `pc` login already has one. `RequestLinkCode`
+  and `Unlink` are both refused for it on the wire -- there is no separate
+  binding to create or remove.
+- **No key fingerprint.** `AuthOk.key_fingerprint` is `None` for a `pc`
+  login -- there is nothing bound to show a player, and `identity.public_key`
+  is `NULL` for every `pc` row in the database, deliberately, rather than a
+  filler value that would look like a credential to something reading the
+  column later. Protocol 5.
+- **No squatting race.** The TOFU risk named above -- someone claims an
+  identity before its real owner ever connects -- does not apply: a `pc:`
+  row can only ever belong to the account whose handle it is, and getting in
+  requires that account's password, not merely being first to say a name.
+
+What this does *not* change: a `pc` login still costs the same Argon2
+verification whether or not the username exists
+(`Db::verify_password_login`), and gets the one generic "that username and
+password do not match" for either failure, same as the website. Everything
+below this section about accounts, handles and playtime applies to a `pc`
+identity exactly as it does to a console's.
 
 ## Names: three layers, and the rule between them
 
@@ -85,11 +217,11 @@ linked. That is `resolve_display_name`, and it is one function:
 |---|---|---|
 | Account linked | the account's display name | handle is globally unique |
 | No account, console reported a name | `Steve#A1B2` | tag disambiguates |
-| No account, no name (common — `FRD_GetMyScreenName` fails if the friend service is unset) | `Player#A1B2` | tag disambiguates |
+| No account, no name (common — `FRD_GetMyScreenName` fails if the friend service is unset; `nn::act::GetMiiName` is the Wii U's equivalent) | `Player#A1B2` | tag disambiguates |
 
 The tag is four hex characters of `sha1("alphacomputer/tag/v1\0" || canonical_id)`.
-It depends on the **canonical** ID, so the same friend code on two platforms gets
-two different tags — tested.
+It depends on the **canonical** ID, so a 3DS and a Wii U carrying the same
+principal ID get two different tags — tested.
 
 **Two players may share a display name and that is fine.** Only handles are
 unique, and only handles are compared case-insensitively (`Grisu` and `GRISU`
@@ -179,6 +311,43 @@ already open**, with no re-login — tested.
   token is the authorisation and a console may only ever unlink itself.
 - Only a console the account actually holds may be unlinked — checked against the
   database, not taken from the form's hidden field.
+
+## Playtime
+
+Hours played are **counted by this server from its own clock**, never taken from
+a number a console reports about itself. A console sends `StillPlaying` every
+5–10 s while the player is in a world, and the server credits the seconds since
+that console's previous ping, capped at 30 s. The rule and the two properties it
+guarantees are in [protocol.md](protocol.md#playtime); the short version is that
+sending the ping faster cannot buy a second, so there is nothing to throttle.
+
+Where it lands:
+
+- `play_stats.seconds_online`, per console. Grouping this by namespace is the
+  front page's per-platform breakdown.
+- `account_console`, per account **and** per console, which is what the profile's
+  "Plays on" list reads.
+
+`account_console` is a history table and outlives the link: **unlinking a
+console stops it playing under the account and does not erase the hours it
+already played there** — and those hours still count toward the player's total.
+A total that dropped when an old console came off the account would be telling
+the player they had played less than they had, and it would not add up to the
+list printed directly above it. An unlinked console is shown as unlinked rather
+than as current; its hours are frozen at what they were, so a console that has
+changed hands does not keep adding to its old owner's total.
+
+The same table is why an operator clearing an `identity` row — the out-of-band
+recovery above — does not quietly reduce anyone's hours. It has **no foreign key
+to `identity`**, deliberately: an `ON DELETE CASCADE` from one would be exactly
+the erasure this table exists to prevent.
+
+Linking a console brings the hours it has already played with it, or linking
+would look like it had reset them. The seed is **the seconds no account has yet
+claimed** — the console's lifetime total minus whatever every `account_console`
+row for it already holds. One expression covers every case: a first link brings
+the whole history, a re-link brings only what was played in between, and a
+console moving to a second account cannot carry hours the first has counted.
 
 ## Threats deliberately not addressed
 

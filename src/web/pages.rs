@@ -4,8 +4,9 @@
 //! three forms; a build-time templating dependency would be more machinery than
 //! the thing it renders. Everything interpolated goes through [`escape`].
 
-use crate::db::{PlayStats, Totals};
+use crate::db::{PlayStats, PlayedOn, Totals};
 use crate::identity::account::{Account, DisplayName, Identity, MAX_DISPLAY_NAME_LEN};
+use crate::identity::platform_id::Platform;
 
 /// Escapes text for HTML element and attribute context.
 ///
@@ -80,7 +81,18 @@ pub fn shell(title: &str, logged_in: bool, body: &str) -> String {
     )
 }
 
-pub fn home(totals: &Totals, sessions_open: usize, relays_open: usize) -> String {
+/// Seconds as hours, to one decimal. One function so the front page and the
+/// profile never disagree about what "hours" means.
+fn hours(seconds: i64) -> String {
+    format!("{:.1}", seconds.max(0) as f64 / 3600.0)
+}
+
+pub fn home(
+    totals: &Totals,
+    by_platform: &[(Platform, i64)],
+    sessions_open: usize,
+    relays_open: usize,
+) -> String {
     let total_links = totals.direct_links + totals.relayed_links;
     // The number worth watching: if this falls, the punch strategy is failing
     // and the relay is paying for it.
@@ -100,8 +112,10 @@ pub fn home(totals: &Totals, sessions_open: usize, relays_open: usize) -> String
 <tr><th>Worlds hosted online</th><td class="num">{}</td></tr>
 <tr><th>Sessions connected</th><td class="num">{total_links}</td></tr>
 <tr><th>Worlds transferred</th><td class="num">{}</td></tr>
+<tr><th>Total hours played</th><td class="num">{played}</td></tr>
 <tr><th>Connections made directly</th><td class="num">{direct_pct}</td></tr>
 </table></div>
+{per_platform}
 <h2>Getting started</h2>
 <p><a href="/register">Register an account</a> with a username and password, then
 link your consoles to it &mdash; your account name is then used everywhere, on
@@ -109,8 +123,38 @@ every console you own.</p>
 <p class="tag">You do not need an account to play. A console works on its own and
 shows up under its friend-list name; an account is what makes several consoles
 one player.</p>"#,
-        totals.identities, totals.accounts, totals.worlds_hosted, totals.worlds_transferred
+        totals.identities,
+        totals.accounts,
+        totals.worlds_hosted,
+        totals.worlds_transferred,
+        played = hours(totals.seconds_played),
+        per_platform = platform_hours(by_platform),
     )
+}
+
+/// The per-platform breakdown under the front page's totals.
+///
+/// **Only namespaces that have a console in them appear.** The Wii U row shows
+/// up the day the first AlphaU console logs in and not before, so the table is
+/// a record of what has happened rather than a list of ports that might exist.
+fn platform_hours(by_platform: &[(Platform, i64)]) -> String {
+    if by_platform.iter().all(|(_, seconds)| *seconds <= 0) {
+        return String::new();
+    }
+    let mut out = String::from(
+        r#"<h2>Hours by platform</h2><div class="panel"><table>
+<tr><th>Platform</th><th>Port</th><th class="num">Hours played</th></tr>"#,
+    );
+    for (platform, seconds) in by_platform {
+        out.push_str(&format!(
+            r#"<tr><td>{}</td><td class="tag">{}</td><td class="num">{}</td></tr>"#,
+            escape(platform.label()),
+            escape(platform.port_name()),
+            hours(*seconds),
+        ));
+    }
+    out.push_str("</table></div>");
+    out
 }
 
 pub fn login(error: Option<&str>) -> String {
@@ -193,10 +237,15 @@ would rather not.</p>"#,
 
 /// The profile. One page for both kinds of viewer: an account shows every
 /// console linked to it with a combined total, a bare console shows itself.
+///
+/// `played_on` is the *history* -- every console this player has ever played
+/// on, which is not the same list as `consoles` because a console that has
+/// been unlinked keeps the hours it played. See `migrations/0004_playtime.sql`.
 pub fn profile(
     name: &DisplayName,
     account: Option<&Account>,
     consoles: &[(Identity, PlayStats)],
+    played_on: &[PlayedOn],
 ) -> String {
     let heading = escape(&name.label());
     let sub = if account.is_some() {
@@ -254,15 +303,20 @@ pub fn profile(
         out.push_str("</table></div>");
     }
 
+    out.push_str(&plays_on(played_on));
+
     // Totalled across every console, which is the number an account is for.
     let total: PlayStats = consoles.iter().fold(PlayStats::default(), |mut acc, (_, s)| {
         acc.sessions_hosted += s.sessions_hosted;
         acc.sessions_joined += s.sessions_joined;
         acc.direct_links += s.direct_links;
         acc.relayed_links += s.relayed_links;
-        acc.seconds_online += s.seconds_online;
         acc
     });
+    // **Hours come from the history, not from the consoles linked today**, so
+    // this adds up to exactly what the "Plays on" list above it shows. A
+    // console the player has unlinked keeps counting: those hours were played.
+    let seconds_played: i64 = played_on.iter().map(|p| p.seconds).sum();
     let links = total.direct_links + total.relayed_links;
     let direct = if links > 0 {
         format!("{} of {}", total.direct_links, links)
@@ -274,12 +328,78 @@ pub fn profile(
 <tr><th>Sessions hosted</th><td class="num">{}</td></tr>
 <tr><th>Sessions joined</th><td class="num">{}</td></tr>
 <tr><th>Connected directly</th><td class="num">{direct}</td></tr>
-<tr><th>Hours online</th><td class="num">{:.1}</td></tr>
-</table></div>"#,
+<tr><th>Hours played</th><td class="num">{hours}</td></tr>
+</table></div>
+<p class="tag">Hours are counted by the server while a console says it is in a
+world, from the server's own clock &mdash; never from a number a console reports
+about itself. A console you have unlinked keeps the hours it played.</p>"#,
         total.sessions_hosted,
         total.sessions_joined,
-        total.seconds_online as f64 / 3600.0,
+        hours = hours(seconds_played),
     ));
+    out
+}
+
+/// **"Plays on"** &mdash; every console this player has ever played on, with the
+/// hours on each and a per-platform total above them.
+///
+/// A console that has since been unlinked still appears, tagged as such: the
+/// hours were played and the list would be a lie without them. A console that
+/// is linked but has never been played shows zero rather than being hidden,
+/// because a player who has just linked one wants to see it land here.
+fn plays_on(played_on: &[PlayedOn]) -> String {
+    if played_on.is_empty() {
+        return String::from(
+            r#"<h2>Plays on</h2><div class="panel"><p class="tag">Nothing yet &mdash;
+this player has not been online on a console.</p></div>"#,
+        );
+    }
+
+    // In `Platform::ALL`'s order, so the summary reads the same every time.
+    let mut per_platform: Vec<(Platform, i64)> = Vec::new();
+    for platform in Platform::ALL {
+        let seconds: i64 = played_on
+            .iter()
+            .filter(|p| p.platform_id.platform() == platform)
+            .map(|p| p.seconds)
+            .sum();
+        if played_on.iter().any(|p| p.platform_id.platform() == platform) {
+            per_platform.push((platform, seconds));
+        }
+    }
+    let summary: Vec<String> = per_platform
+        .iter()
+        .map(|(platform, seconds)| {
+            format!("{} ({} h)", escape(platform.label()), hours(*seconds))
+        })
+        .collect();
+
+    let mut out = format!(
+        r#"<h2>Plays on</h2><p class="sub">{}</p><div class="panel"><table>
+<tr><th>Platform</th><th>Console</th><th>Name</th><th class="num">Hours</th><th></th></tr>"#,
+        summary.join(" &middot; ")
+    );
+    for entry in played_on {
+        let platform = entry.platform_id.platform();
+        let note = if entry.still_linked {
+            String::new()
+        } else {
+            r#"<span class="tag">unlinked</span>"#.to_string()
+        };
+        out.push_str(&format!(
+            r#"<tr><td>{}</td><td><code>{}</code></td><td>{}</td>
+<td class="num">{}</td><td>{note}</td></tr>"#,
+            escape(platform.label()),
+            escape(&entry.platform_id.pretty()),
+            entry
+                .platform_name
+                .as_deref()
+                .map(escape)
+                .unwrap_or_else(|| r#"<span class="tag">not reported</span>"#.into()),
+            hours(entry.seconds),
+        ));
+    }
+    out.push_str("</table></div>");
     out
 }
 
@@ -411,9 +531,22 @@ mod tests {
             account: None,
         };
         let name = crate::identity::account::resolve_display_name(&identity, None);
-        let html = profile(&name, None, &[(identity, PlayStats::default())]);
+        let played_on = vec![PlayedOn {
+            platform_id: identity.platform_id.clone(),
+            platform_name: identity.platform_name.clone(),
+            seconds: 3600,
+            first_played: 0,
+            last_played: 0,
+            still_linked: false,
+        }];
+        let html = profile(&name, None, &[(identity, PlayStats::default())], &played_on);
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(html.contains("&lt;img src=x"));
+        // The "Plays on" list shows the same name again, so it gets its own
+        // assertion rather than riding on the console table's.
+        let (_, plays_on) = html.split_once("Plays on").expect("the section renders");
+        assert!(!plays_on.contains("<img src=x"), "{plays_on}");
+        assert!(plays_on.contains("&lt;img src=x"), "{plays_on}");
     }
 
     #[test]
@@ -427,7 +560,7 @@ mod tests {
 
     #[test]
     fn the_home_page_reports_a_dash_before_any_connections() {
-        let html = home(&Totals::default(), 0, 0);
+        let html = home(&Totals::default(), &[], 0, 0);
         assert!(html.contains("—"));
         let busy = home(
             &Totals {
@@ -437,7 +570,9 @@ mod tests {
                 relayed_links: 1,
                 worlds_hosted: 7,
                 worlds_transferred: 5,
+                seconds_played: 9000,
             },
+            &[(Platform::Ctr, 5400), (Platform::Cafe, 3600)],
             2,
             1,
         );
@@ -445,5 +580,64 @@ mod tests {
         assert!(busy.contains(r#"Sessions connected</th><td class="num">4<"#), "{busy}");
         assert!(busy.contains(r#"Worlds hosted online</th><td class="num">7<"#), "{busy}");
         assert!(busy.contains(r#"Worlds transferred</th><td class="num">5<"#), "{busy}");
+        assert!(busy.contains(r#"Total hours played</th><td class="num">2.5<"#), "{busy}");
+    }
+
+    /// The front page's breakdown is per namespace, and a namespace nobody has
+    /// played on is absent rather than a row of zeroes.
+    #[test]
+    fn the_home_page_breaks_hours_down_by_platform() {
+        let totals = Totals { seconds_played: 3600, ..Totals::default() };
+        let only_3ds = home(&totals, &[(Platform::Ctr, 3600)], 0, 0);
+        assert!(only_3ds.contains("Nintendo 3DS"), "{only_3ds}");
+        assert!(!only_3ds.contains("Wii U"), "no Wii U row before AlphaU: {only_3ds}");
+
+        let both = home(
+            &Totals { seconds_played: 7200, ..Totals::default() },
+            &[(Platform::Ctr, 3600), (Platform::Cafe, 3600)],
+            0,
+            0,
+        );
+        assert!(both.contains("Wii U"), "{both}");
+        assert!(both.contains("AlphaU"), "{both}");
+
+        // Nothing played anywhere: no table at all rather than an empty one.
+        assert!(!home(&Totals::default(), &[(Platform::Ctr, 0)], 0, 0).contains("Hours by platform"));
+    }
+
+    /// The list the player asked for: every console they have ever played on,
+    /// including one they have since unlinked.
+    #[test]
+    fn plays_on_keeps_a_console_that_has_been_unlinked() {
+        use crate::identity::platform_id::{friend_code_for, principal_id_string, PlatformId};
+        let ctr = PlatformId::new(
+            Platform::Ctr,
+            &format!("{:012}", friend_code_for(0x1111_1111)),
+        )
+        .unwrap();
+        let wiiu = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
+        let played_on = vec![
+            PlayedOn {
+                platform_id: ctr,
+                platform_name: Some("Grisu".into()),
+                seconds: 7200,
+                first_played: 1,
+                last_played: 2,
+                still_linked: true,
+            },
+            PlayedOn {
+                platform_id: wiiu,
+                platform_name: Some("Grisu".into()),
+                seconds: 1800,
+                first_played: 1,
+                last_played: 2,
+                still_linked: false,
+            },
+        ];
+        let html = plays_on(&played_on);
+        assert!(html.contains("Plays on"), "{html}");
+        assert!(html.contains("Nintendo 3DS (2.0 h)"), "{html}");
+        assert!(html.contains("Wii U (0.5 h)"), "{html}");
+        assert_eq!(html.matches("unlinked").count(), 1, "only the Wii U: {html}");
     }
 }

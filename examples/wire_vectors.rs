@@ -80,7 +80,16 @@ fn main() {
             "kAcAuthAnonymous",
             ClientMsg::Auth { signature: [0x5c; 64], platform_name: None },
         ),
+        (
+            "kAcHelloPassword",
+            ClientMsg::HelloPassword {
+                protocol: PROTOCOL,
+                handle: "Grisu".into(),
+                password: "correct horse battery staple".into(),
+            },
+        ),
         ("kAcKeepalive", ClientMsg::Keepalive { token }),
+        ("kAcStillPlaying", ClientMsg::StillPlaying { token }),
         (
             "kAcHostSession",
             ClientMsg::HostSession {
@@ -120,9 +129,29 @@ fn main() {
         ("kAcUnlink", ClientMsg::Unlink { token }),
     ];
 
+    // The same handshake from a Wii U, in both the shapes that namespace takes
+    // -- a user whose slot has an NNID, and one whose slot has none -- so
+    // AlphaU's encoder has bytes to check against before it has ever reached
+    // this server.
+    let cafe_hellos = [
+        ("kAcHelloWiiU", "wiiu:0123456789"),
+        (
+            "kAcHelloWiiULocal",
+            "wiiu:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40",
+        ),
+    ];
+
     println!("// What the console sends. The C++ encoder must produce these exactly.");
     for (name, msg) in &client {
         bytes(name, &msg.encode().unwrap());
+    }
+    for (name, identity) in &cafe_hellos {
+        let hello = ClientMsg::Hello {
+            protocol: PROTOCOL,
+            identity: (*identity).into(),
+            public_key: [0x2a; 32],
+        };
+        bytes(name, &hello.encode().unwrap());
     }
     println!();
 
@@ -138,7 +167,7 @@ fn main() {
                 display_name: "Grisu the Builder".into(),
                 account_handle: Some("Grisu".into()),
                 first_claim: false,
-                key_fingerprint: "abcd-ef01-2345-6789".into(),
+                key_fingerprint: Some("abcd-ef01-2345-6789".into()),
                 transfer_port: 7719,
             },
         ),
@@ -149,8 +178,20 @@ fn main() {
                 display_name: "Steve#A1B2".into(),
                 account_handle: None,
                 first_claim: true,
-                key_fingerprint: "0f1e-2d3c-4b5a-6978".into(),
+                key_fingerprint: Some("0f1e-2d3c-4b5a-6978".into()),
                 transfer_port: 0,
+            },
+        ),
+        (
+            "kAcAuthOkPc",
+            ServerMsg::AuthOk {
+                token,
+                display_name: "Grisu the Builder".into(),
+                account_handle: Some("Grisu".into()),
+                first_claim: false,
+                // A pc login has no key, so nothing to fingerprint.
+                key_fingerprint: None,
+                transfer_port: 7719,
             },
         ),
         (
@@ -158,6 +199,10 @@ fn main() {
             ServerMsg::AuthFail { reason: "already bound to a different key".into() },
         ),
         ("kAcKeepaliveAck", ServerMsg::KeepaliveAck { reflexive: addr("[2001:db8::5]:9000") }),
+        (
+            "kAcPlaytimeAck",
+            ServerMsg::PlaytimeAck { credited_s: 8, total_s: 123_456 },
+        ),
         (
             "kAcSessionOpened",
             ServerMsg::SessionOpened { session_id: 9, join_code: "PIGLIN".into() },

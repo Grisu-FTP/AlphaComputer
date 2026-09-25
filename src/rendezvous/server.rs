@@ -15,7 +15,7 @@ use crate::db::{Db, StatColumn};
 use crate::directory::{Directory, DirectoryError};
 use crate::identity::account::{resolve_display_name, Identity};
 use crate::identity::auth::{AuthError, Challenge, Outcome, PublicKey};
-use crate::identity::platform_id::PlatformId;
+use crate::identity::platform_id::{Platform, PlatformId};
 use crate::relay::Relay;
 use crate::rendezvous::punch::{candidates_for, Attempt, PunchState, Side, PUNCH_WINDOW};
 use crate::web::linkcode;
@@ -28,6 +28,23 @@ pub const PEER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Unanswered challenges are dropped after this.
 pub const CHALLENGE_SWEEP: Duration = Duration::from_secs(60);
 
+/// The most one `StillPlaying` can ever be worth.
+///
+/// **This is the ceiling, not the rate.** A console pings every 5-10 s, so a
+/// ping is normally worth the 5-10 s since the last one; this caps what a gap
+/// can buy, so a lid closed for an hour credits half a minute rather than an
+/// hour of not playing. It cannot be used to *gain* time -- the credit is
+/// always the smaller of this and the seconds that really passed.
+pub const PLAYTIME_MAX_STEP: Duration = Duration::from_secs(30);
+
+/// How many seconds pile up in memory before they are written.
+///
+/// Playtime is credited a handful of seconds at a time by every console at
+/// once; one `UPDATE` per ping per console would be a write every few seconds
+/// each, for a number nobody reads in real time. A minute's worth is one write
+/// and a crash costs at most a minute per player.
+pub const PLAYTIME_FLUSH: u32 = 60;
+
 /// An authenticated console.
 #[derive(Debug, Clone)]
 pub struct Peer {
@@ -37,6 +54,15 @@ pub struct Peer {
     pub last_seen: Instant,
     /// The session this console is a guest in, for cleanup when it goes quiet.
     pub joined: Option<u64>,
+    /// When this console last said it was playing, and `None` between
+    /// stretches. **The only clock playtime is measured against** -- it is this
+    /// server's, so nothing a console sends can move it.
+    pub last_play_ping: Option<Instant>,
+    /// Whole seconds credited but not yet written. See [`PLAYTIME_FLUSH`].
+    pub owed_seconds: u32,
+    /// The player's lifetime seconds, read once at login and carried forward,
+    /// so a `PlaytimeAck` can answer without a query per ping.
+    pub total_seconds: u32,
 }
 
 /// One datagram to send. The loop does the sending; the handler stays testable.
@@ -103,6 +129,24 @@ impl Rendezvous {
         self.peers.get(token)
     }
 
+    /// Writes out whatever a peer has accrued and clears it. Called at the
+    /// flush threshold, when a stretch of play ends, and whenever a peer is
+    /// about to be dropped -- **every path that loses a `Peer` has to come
+    /// through here**, or its last minute is lost.
+    fn flush_playtime(db: &Db, peer: &mut Peer) {
+        let owed = std::mem::take(&mut peer.owed_seconds);
+        Self::credit(db, &peer.identity, owed);
+    }
+
+    fn credit(db: &Db, identity: &PlatformId, seconds: u32) {
+        if seconds == 0 {
+            return;
+        }
+        if let Err(e) = db.add_playtime(identity, seconds as i64) {
+            tracing::error!(error = %e, %identity, "crediting playtime");
+        }
+    }
+
     /// Decodes and dispatches one datagram, returning what to send back.
     ///
     /// **A malformed or unauthorised datagram produces at most one reply**, and
@@ -135,7 +179,11 @@ impl Rendezvous {
             ClientMsg::Auth { signature, platform_name } => {
                 self.on_auth(from, &signature, platform_name.as_deref(), now)
             }
+            ClientMsg::HelloPassword { handle, password, .. } => {
+                self.on_hello_password(from, &handle, &password, now)
+            }
             ClientMsg::Keepalive { token } => self.on_keepalive(from, &token, now),
+            ClientMsg::StillPlaying { token } => self.on_still_playing(from, &token, now),
             ClientMsg::HostSession {
                 token, world_name, game, max_players, locked, local_addr,
             } => self.on_host(from, &token, world_name, game, max_players, locked, local_addr, now),
@@ -243,34 +291,129 @@ impl Rendezvous {
         }
 
         let display = resolve_display_name(&login.identity, login.account.as_ref());
+        let account_handle = login.account.map(|a| a.handle.as_str().to_string());
+        self.finish_login(
+            from,
+            challenge.identity,
+            display.label(),
+            account_handle,
+            first_claim,
+            Some(key.fingerprint()),
+            now,
+        )
+    }
+
+    /// **The `pc` build's whole login.** No public key, no `Challenge`, no
+    /// separate `Auth` -- the account's password is the credential, checked
+    /// fresh right here exactly as the website checks it, so a wrong guess
+    /// costs the same Argon2 verification whether or not the username exists
+    /// (`Db::verify_password_login`). A desktop identity's namespace is the
+    /// account's own handle -- see `docs/identity.md` -- so there is no key to
+    /// stake and no link code to type: a successful password check *is* the
+    /// link, every time.
+    fn on_hello_password(
+        &mut self,
+        from: SocketAddr,
+        handle: &str,
+        password: &str,
+        now: Instant,
+    ) -> Vec<Outgoing> {
+        let account = match self.db.verify_password_login(handle, password) {
+            Ok(Some(account)) => account,
+            Ok(None) => {
+                return vec![Outgoing {
+                    to: from,
+                    msg: ServerMsg::AuthFail {
+                        reason: "that username and password do not match".into(),
+                    },
+                }];
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "verifying a pc login");
+                return Self::error(from, "the server could not verify that login");
+            }
+        };
+        // A stored handle was validated by `Handle::new` when the account was
+        // registered, and that charset is a subset of what a `pc` id accepts,
+        // so this can never fail.
+        let identity = PlatformId::new(Platform::Pc, account.handle.folded())
+            .expect("a registered account handle is always a valid pc identity");
+        let login = match self.db.record_password_login(&identity, account.id) {
+            Ok(login) => login,
+            Err(e) => {
+                tracing::error!(error = %e, "recording a pc login");
+                return Self::error(from, "the server could not record the login");
+            }
+        };
+        let display = resolve_display_name(&login.identity, login.account.as_ref());
+        let account_handle = login.account.map(|a| a.handle.as_str().to_string());
+        self.finish_login(from, identity, display.label(), account_handle, login.first_claim, None, now)
+    }
+
+    /// The tail of every successful login, `pc` or console alike: a fresh
+    /// token, the peer entry it names, and the `AuthOk` that carries it back.
+    ///
+    /// **A login supersedes the one before it.** The introduction finds a host
+    /// by identity, and a stale entry from a console that left the online
+    /// menu and came back would otherwise be found as often as the live one --
+    /// its `PunchNow` sent to a socket that no longer exists. The old peer is
+    /// flushed rather than dropped: it may be holding seconds this player has
+    /// already played.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_login(
+        &mut self,
+        from: SocketAddr,
+        identity: PlatformId,
+        display_name: String,
+        account_handle: Option<String>,
+        first_claim: bool,
+        key_fingerprint: Option<String>,
+        now: Instant,
+    ) -> Vec<Outgoing> {
         let mut token = [0u8; TOKEN_LEN];
         rand::thread_rng().fill_bytes(&mut token);
-        // **A login supersedes the one before it.** The introduction finds a
-        // host by identity, and a stale entry from a console that left the
-        // online menu and came back would otherwise be found as often as the
-        // live one -- its PunchNow sent to a socket that no longer exists.
-        self.peers.retain(|_, p| p.identity != challenge.identity);
+        let stale: Vec<[u8; TOKEN_LEN]> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.identity == identity)
+            .map(|(token, _)| *token)
+            .collect();
+        for token in stale {
+            if let Some(mut peer) = self.peers.remove(&token) {
+                Self::flush_playtime(&self.db, &mut peer);
+            }
+        }
+        // Read after the flush, so a console that reconnects is told a total
+        // that includes the seconds its previous login was still holding.
+        let total_seconds = self
+            .db
+            .playtime_for(&identity)
+            .unwrap_or(0)
+            .clamp(0, u32::MAX as i64) as u32;
         self.peers.insert(
             token,
             Peer {
-                identity: challenge.identity.clone(),
-                display_name: display.label(),
+                identity: identity.clone(),
+                display_name: display_name.clone(),
                 addr: from,
                 last_seen: now,
                 joined: None,
+                last_play_ping: None,
+                owed_seconds: 0,
+                total_seconds,
             },
         );
         if first_claim {
-            tracing::info!(identity = %challenge.identity, "new identity claimed");
+            tracing::info!(%identity, "new identity claimed");
         }
         vec![Outgoing {
             to: from,
             msg: ServerMsg::AuthOk {
                 token,
-                display_name: display.label(),
-                account_handle: login.account.map(|a| a.handle.as_str().to_string()),
+                display_name,
+                account_handle,
                 first_claim,
-                key_fingerprint: key.fingerprint(),
+                key_fingerprint,
                 transfer_port: self.transfer_port,
             },
         }]
@@ -306,6 +449,81 @@ impl Rendezvous {
             Ok(_) => vec![Outgoing { to: from, msg: ServerMsg::KeepaliveAck { reflexive: from } }],
             Err(out) => out,
         }
+    }
+
+    /// **Playtime, and the one rule that makes it worth recording.**
+    ///
+    /// A console says only "I am still playing". How much that is worth is
+    /// decided here, from this server's own clock: the seconds since the same
+    /// console's previous ping, capped at [`PLAYTIME_MAX_STEP`].
+    ///
+    /// The invariant, which `pinging_faster_does_not_buy_a_single_second`
+    /// defends: **the seconds credited over a login can never exceed the
+    /// seconds that have actually passed since its first ping.** The mark moves
+    /// forward by exactly what was credited and never past `now`, so two pings
+    /// a millisecond apart credit the millisecond between them -- which rounds
+    /// to nothing -- and a thousand of them credit no more than one would have.
+    /// There is nothing to gain by sending more of these, which is why there is
+    /// no throttle on them.
+    ///
+    /// The first ping of a stretch is worth zero. There is no earlier mark to
+    /// measure from, and inventing one would be inventing playtime.
+    fn on_still_playing(
+        &mut self,
+        from: SocketAddr,
+        token: &[u8; TOKEN_LEN],
+        now: Instant,
+    ) -> Vec<Outgoing> {
+        let identity = match self.touch(from, token, now) {
+            Ok(identity) => identity,
+            Err(out) => return out,
+        };
+        let Some(peer) = self.peers.get_mut(token) else {
+            return Vec::new();
+        };
+        let (credited, mark) = match peer.last_play_ping {
+            Some(previous) => {
+                let elapsed = now.saturating_duration_since(previous);
+                if elapsed > PLAYTIME_MAX_STEP {
+                    // Too long a gap to have been play. Cap it, and measure
+                    // the next one from *now* -- carrying the remainder
+                    // forward would let a console drain an hour of absence
+                    // thirty seconds at a time.
+                    (PLAYTIME_MAX_STEP.as_secs() as u32, now)
+                } else {
+                    // Whole seconds only, and the mark moves by exactly what
+                    // was credited rather than to `now`. **The fraction left
+                    // over is not lost** -- the next ping measures it again.
+                    // Rounding it away every time would quietly discard most
+                    // of a second per ping, which at this cadence is several
+                    // percent of a player's hours.
+                    let whole = elapsed.as_secs() as u32;
+                    (whole, previous + Duration::from_secs(whole as u64))
+                }
+            }
+            None => (0, now),
+        };
+        // The mark never moves past `now`, which is what makes a burst of
+        // pings worthless: each measures from the one before it, and a
+        // sub-second gap is zero whole seconds.
+        peer.last_play_ping = Some(mark);
+        peer.owed_seconds = peer.owed_seconds.saturating_add(credited);
+        peer.total_seconds = peer.total_seconds.saturating_add(credited);
+        let total = peer.total_seconds;
+        let owed = if peer.owed_seconds >= PLAYTIME_FLUSH {
+            std::mem::take(&mut peer.owed_seconds)
+        } else {
+            0
+        };
+        Self::credit(&self.db, &identity, owed);
+        vec![Outgoing {
+            to: from,
+            msg: ServerMsg::PlaytimeAck {
+                // Capped at `PLAYTIME_MAX_STEP`, which is far inside a `u16`.
+                credited_s: credited.min(u16::MAX as u32) as u16,
+                total_s: total,
+            },
+        }]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -589,6 +807,12 @@ impl Rendezvous {
             Ok(id) => id,
             Err(out) => return out,
         };
+        // A `pc` identity *is* the account's handle -- there is no separate
+        // console binding to remove, and unlinking it would only be undone by
+        // the next password login.
+        if identity.platform() == Platform::Pc {
+            return Self::error(from, "a pc login has no console binding to unlink");
+        }
         let record = match self.db.identity(&identity) {
             Ok(Some(record)) => record,
             Ok(None) => return Self::error(from, "this console has no identity here"),
@@ -629,6 +853,12 @@ impl Rendezvous {
             Ok(id) => id,
             Err(out) => return out,
         };
+        // A `pc` login already signed in as its account; a link code exists to
+        // prove possession of a console that has no password of its own, which
+        // is not this case.
+        if identity.platform() == Platform::Pc {
+            return Self::error(from, "a pc login is already signed in to its account");
+        }
         match linkcode::issue(&self.db, &identity) {
             Ok((code, ttl)) => vec![Outgoing {
                 to: from,
@@ -641,10 +871,47 @@ impl Rendezvous {
         }
     }
 
+    /// Writes out every second every console is still holding. **For a clean
+    /// shutdown**, which would otherwise lose up to [`PLAYTIME_FLUSH`] seconds
+    /// per player -- a crash is allowed to cost that, an orderly stop is not.
+    pub fn flush_all_playtime(&mut self) {
+        let owed: Vec<(PlatformId, u32)> = self
+            .peers
+            .values_mut()
+            .filter(|p| p.owed_seconds > 0)
+            .map(|p| (p.identity.clone(), std::mem::take(&mut p.owed_seconds)))
+            .collect();
+        for (identity, seconds) in owed {
+            Self::credit(&self.db, &identity, seconds);
+        }
+    }
+
     /// Housekeeping. Run on a timer: drops silent consoles, dead sessions,
     /// stale relays and unanswered challenges, and settles punches nobody
     /// reported on.
     pub fn sweep(&mut self, now: Instant) -> Vec<Outgoing> {
+        // **Playtime before peers**, so a console that has just timed out is
+        // credited the seconds it was still holding rather than losing them
+        // with its row. The same pass closes a stretch of play that has gone
+        // quiet -- the player stopped, so the remainder is written now and the
+        // next ping starts a fresh stretch measuring from itself.
+        let mut stale = Vec::new();
+        for peer in self.peers.values_mut() {
+            let gone = now.duration_since(peer.last_seen) > PEER_TIMEOUT;
+            let stopped = peer
+                .last_play_ping
+                .is_some_and(|at| now.duration_since(at) > PLAYTIME_MAX_STEP);
+            if gone || stopped {
+                peer.last_play_ping = None;
+                let owed = std::mem::take(&mut peer.owed_seconds);
+                if owed > 0 {
+                    stale.push((peer.identity.clone(), owed));
+                }
+            }
+        }
+        for (identity, owed) in stale {
+            Self::credit(&self.db, &identity, owed);
+        }
         self.peers.retain(|_, p| now.duration_since(p.last_seen) <= PEER_TIMEOUT);
         self.challenges
             .retain(|_, (_, _, at)| now.duration_since(*at) <= CHALLENGE_SWEEP);

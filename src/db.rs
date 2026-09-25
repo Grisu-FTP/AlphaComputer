@@ -38,10 +38,18 @@ const MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: include_str!("../migrations/0003_display_name_24.sql"),
     },
+    Migration {
+        version: 4,
+        sql: include_str!("../migrations/0004_playtime.sql"),
+    },
+    Migration {
+        version: 5,
+        sql: include_str!("../migrations/0005_pc_password_login.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// Applies whatever is missing.
 ///
@@ -205,16 +213,23 @@ impl Db {
     }
 
     /// The key bound to an identity, if anyone has claimed it.
+    ///
+    /// **Two kinds of "nothing" here**, told apart deliberately: no row at all
+    /// (nobody has this identity), and a row whose `public_key` is `NULL` --
+    /// which is every `pc` identity since protocol 5, because a desktop login
+    /// checks a password fresh each time rather than staking a key. Reading
+    /// the column as `Option<Vec<u8>>` rather than `Vec<u8>` is what keeps the
+    /// second case from erroring as a malformed row.
     pub fn bound_key(&self, id: &PlatformId) -> Result<Option<PublicKey>> {
         self.with(|conn| {
-            let raw: Option<Vec<u8>> = conn
+            let raw: Option<Option<Vec<u8>>> = conn
                 .query_row(
                     "SELECT public_key FROM identity WHERE platform = ?1 AND platform_id = ?2",
                     params![id.platform().tag(), id.id()],
                     |row| row.get(0),
                 )
                 .optional()?;
-            Ok(match raw {
+            Ok(match raw.flatten() {
                 Some(bytes) => Some(PublicKey::from_bytes(&bytes)?),
                 None => None,
             })
@@ -266,6 +281,48 @@ impl Db {
                 None => None,
             };
             Ok(LoginResult { identity, account, first_claim })
+        })
+    }
+
+    /// Records (or refreshes) a `pc` login. **There is no key here to check**:
+    /// the caller has already verified the account's password with
+    /// [`Db::verify_password_login`], and that -- checked fresh, every login --
+    /// is the whole credential, the way `docs/identity.md` explains a desktop
+    /// build's identity is the account's own handle rather than a console
+    /// staking a key of its own. `account_id` is always set to the account
+    /// that just signed in; a `pc:` row can never point at any other one, so
+    /// there is no separate link step the way a console has.
+    pub fn record_password_login(&self, id: &PlatformId, account: AccountId) -> Result<LoginResult> {
+        let now = now_unix();
+        self.with(|conn| {
+            let existed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identity WHERE platform = ?1 AND platform_id = ?2)",
+                params![id.platform().tag(), id.id()],
+                |row| row.get(0),
+            )?;
+            if existed {
+                conn.execute(
+                    "UPDATE identity SET last_seen = ?3, account_id = ?4
+                     WHERE platform = ?1 AND platform_id = ?2",
+                    params![id.platform().tag(), id.id(), now, account.0],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO identity
+                       (platform, platform_id, public_key, platform_name, account_id, claimed_at, last_seen)
+                     VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?4)",
+                    params![id.platform().tag(), id.id(), account.0, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO play_stats (platform, platform_id) VALUES (?1, ?2)
+                     ON CONFLICT DO NOTHING",
+                    params![id.platform().tag(), id.id()],
+                )?;
+            }
+            let identity = read_identity(conn, id)?
+                .context("the identity vanished between the write and the read")?;
+            let account = read_account(conn, account)?;
+            Ok(LoginResult { identity, account, first_claim: !existed })
         })
     }
 
@@ -447,6 +504,10 @@ impl Db {
                 "UPDATE identity SET account_id = ?1 WHERE platform = ?2 AND platform_id = ?3",
                 params![account.0, id.platform().tag(), id.id()],
             )?;
+            // So a console that has just been linked appears under "Plays on"
+            // straight away -- **carrying the hours it has already played**,
+            // or linking would look like it reset them.
+            claim_unclaimed_seconds(conn, account, id, now_unix())?;
             Ok(())
         })
     }
@@ -503,6 +564,163 @@ impl Db {
         })
     }
 
+    /// Credits playtime to a console, and to the account it is linked to.
+    ///
+    /// **The caller has already measured the seconds against the server's own
+    /// clock.** Nothing here comes from a console's report -- see
+    /// `Rendezvous::on_still_playing`, which is the only place that decides how
+    /// many seconds a "still playing" ping is worth.
+    pub fn add_playtime(&self, id: &PlatformId, seconds: i64) -> Result<()> {
+        if seconds <= 0 {
+            return Ok(());
+        }
+        let now = now_unix();
+        self.with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            // An upsert, not an `UPDATE`: `record_login` only inserts a
+            // `play_stats` row on a first claim, so an identity claimed before
+            // this table did -- or by any path that skipped it -- would
+            // otherwise have its seconds land on nothing at all.
+            tx.execute(
+                "INSERT INTO play_stats (platform, platform_id, seconds_online)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(platform, platform_id) DO UPDATE SET
+                   seconds_online = seconds_online + excluded.seconds_online",
+                params![id.platform().tag(), id.id(), seconds],
+            )?;
+            let account: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT account_id FROM identity WHERE platform = ?1 AND platform_id = ?2",
+                    params![id.platform().tag(), id.id()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(Some(account)) = account {
+                touch_account_console(&tx, AccountId(account), id, seconds, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The lifetime seconds to show this player: the account's total across
+    /// every console when there is an account, and this console's alone when
+    /// there is not.
+    ///
+    /// **Summed from `account_console`, which is the history.** So a console
+    /// the player has since unlinked still counts -- the hours were played,
+    /// and a total that dropped when you took an old console off your account
+    /// would be telling you that you had played less than you had. It is the
+    /// same number the "Plays on" list adds up to, which is the point.
+    pub fn playtime_for(&self, id: &PlatformId) -> Result<i64> {
+        self.with(|conn| {
+            let account: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT account_id FROM identity WHERE platform = ?1 AND platform_id = ?2",
+                    params![id.platform().tag(), id.id()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(match account {
+                Some(Some(account)) => conn.query_row(
+                    "SELECT COALESCE(SUM(seconds), 0) FROM account_console WHERE account_id = ?1",
+                    params![account],
+                    |row| row.get(0),
+                )?,
+                _ => conn
+                    .query_row(
+                        "SELECT seconds_online FROM play_stats
+                         WHERE platform = ?1 AND platform_id = ?2",
+                        params![id.platform().tag(), id.id()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0),
+            })
+        })
+    }
+
+    /// Every console this account has ever played on, newest first.
+    ///
+    /// The `identity` join is a LEFT one on purpose: a row survives a console
+    /// being unlinked, and `still_linked` is what the page shows instead of
+    /// pretending the console is still there.
+    pub fn consoles_played_on(&self, account: AccountId) -> Result<Vec<PlayedOn>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.platform, c.platform_id, i.platform_name, c.seconds,
+                        c.first_played, c.last_played, i.account_id
+                 FROM account_console c
+                 LEFT JOIN identity i
+                   ON i.platform = c.platform AND i.platform_id = c.platform_id
+                 WHERE c.account_id = ?1
+                 ORDER BY c.last_played DESC, c.first_played DESC",
+            )?;
+            let rows = stmt.query_map(params![account.0], |row| {
+                let platform: String = row.get(0)?;
+                let id: String = row.get(1)?;
+                let linked: Option<i64> = row.get(6)?;
+                Ok((
+                    platform,
+                    id,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    linked == Some(account.0),
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (platform, id, name, seconds, first, last, still_linked) = row?;
+                // A namespace this build does not know is skipped rather than
+                // failing the page -- a row written by a newer build is data,
+                // not a reason to refuse to render a profile.
+                let Some(platform) = Platform::from_tag(&platform) else {
+                    continue;
+                };
+                let Ok(platform_id) = PlatformId::new(platform, &id) else {
+                    continue;
+                };
+                out.push(PlayedOn {
+                    platform_id,
+                    platform_name: name,
+                    seconds,
+                    first_played: first,
+                    last_played: last,
+                    still_linked,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Server-wide seconds played, per namespace, for the front page. Only
+    /// namespaces that have a console in them appear -- so the Wii U shows up
+    /// the day the first AlphaU console logs in, and not before.
+    pub fn playtime_by_platform(&self) -> Result<Vec<(Platform, i64)>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT platform, COALESCE(SUM(seconds_online), 0)
+                 FROM play_stats GROUP BY platform",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (tag, seconds) = row?;
+                if let Some(platform) = Platform::from_tag(&tag) {
+                    out.push((platform, seconds));
+                }
+            }
+            // `Platform::ALL`'s order, so the table reads the same every time
+            // rather than in whatever order SQLite grouped.
+            out.sort_by_key(|(platform, _)| *platform);
+            Ok(out)
+        })
+    }
+
     pub fn stats_for(&self, id: &PlatformId) -> Result<PlayStats> {
         self.with(|conn| {
             conn.query_row(
@@ -535,7 +753,8 @@ impl Db {
                    (SELECT COALESCE(SUM(direct_links), 0) FROM play_stats),
                    (SELECT COALESCE(SUM(relayed_links), 0) FROM play_stats),
                    (SELECT COALESCE(SUM(sessions_hosted), 0) FROM play_stats),
-                   (SELECT COALESCE(SUM(worlds_sent), 0) FROM play_stats)",
+                   (SELECT COALESCE(SUM(worlds_sent), 0) FROM play_stats),
+                   (SELECT COALESCE(SUM(seconds_online), 0) FROM play_stats)",
                 [],
                 |row| {
                     Ok(Totals {
@@ -545,6 +764,7 @@ impl Db {
                         relayed_links: row.get(3)?,
                         worlds_hosted: row.get(4)?,
                         worlds_transferred: row.get(5)?,
+                        seconds_played: row.get(6)?,
                     })
                 },
             )
@@ -611,6 +831,79 @@ pub struct Totals {
     pub worlds_hosted: i64,
     /// As reported by the sending console; see `migrations/0002_worlds_sent.sql`.
     pub worlds_transferred: i64,
+    /// Every second this server has credited to anyone, on every platform.
+    pub seconds_played: i64,
+}
+
+/// One console an account has played on, as the profile's "Plays on" list
+/// shows it. A row outlives the link, so `still_linked` is part of the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayedOn {
+    pub platform_id: PlatformId,
+    /// The friend-list name, when the console's `identity` row still exists.
+    pub platform_name: Option<String>,
+    pub seconds: i64,
+    pub first_played: i64,
+    pub last_played: i64,
+    /// False once the console has been unlinked. The hours stay; the console
+    /// no longer plays under this account.
+    pub still_linked: bool,
+}
+
+/// Moves a console's hours onto an account when it is linked.
+///
+/// **The seed is the seconds no account has claimed yet** -- the console's
+/// lifetime total minus whatever every `account_console` row for it already
+/// holds. That one expression covers every case: a console's first link brings
+/// its whole history with it, a re-link brings only what it played in between,
+/// and a console moving to a second account cannot carry hours the first one
+/// has already counted.
+///
+/// `last_played` is set only when the row is created, and a re-link never moves
+/// it: **linking a console is not playing on it.**
+fn claim_unclaimed_seconds(
+    conn: &Connection,
+    account: AccountId,
+    id: &PlatformId,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO account_console
+           (account_id, platform, platform_id, first_played, last_played, seconds)
+         VALUES (?1, ?2, ?3, ?4, ?4,
+                 MAX(0,
+                     COALESCE((SELECT seconds_online FROM play_stats
+                                WHERE platform = ?2 AND platform_id = ?3), 0)
+                   - COALESCE((SELECT SUM(seconds) FROM account_console
+                                WHERE platform = ?2 AND platform_id = ?3), 0)))
+         ON CONFLICT(account_id, platform, platform_id) DO UPDATE SET
+           seconds = seconds + excluded.seconds",
+        params![account.0, id.platform().tag(), id.id(), now],
+    )?;
+    Ok(())
+}
+
+/// Creates or advances an account's record of a console. `seconds` is what to
+/// add, which is zero when this is only a link being recorded.
+fn touch_account_console(
+    conn: &Connection,
+    account: AccountId,
+    id: &PlatformId,
+    seconds: i64,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO account_console
+           (account_id, platform, platform_id, first_played, last_played, seconds)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+         ON CONFLICT(account_id, platform, platform_id) DO UPDATE SET
+           seconds     = seconds + excluded.seconds,
+           -- Only moved by playtime: re-linking a console is not playing on it.
+           last_played = CASE WHEN excluded.seconds > 0
+                              THEN excluded.last_played ELSE last_played END",
+        params![account.0, id.platform().tag(), id.id(), now, seconds],
+    )?;
+    Ok(())
 }
 
 fn count_linked(conn: &Connection, account: AccountId) -> Result<usize> {
@@ -681,7 +974,7 @@ fn read_account(conn: &Connection, id: AccountId) -> Result<Option<Account>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::platform_id::friend_code_for;
+    use crate::identity::platform_id::{friend_code_for, principal_id_string};
 
     fn id(principal: u32) -> PlatformId {
         let code = format!("{:012}", friend_code_for(principal));
@@ -753,8 +1046,8 @@ mod tests {
     fn an_account_gathers_several_consoles() {
         let db = Db::in_memory().unwrap();
         let ctr = id(0x1111_1111);
-        let other = PlatformId::new(Platform::Cafe, &format!("{:012}", friend_code_for(0x2222_2222)))
-            .unwrap();
+        let other =
+            PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
         db.record_login(&ctr, &key(1), Some("Grisu"), true).unwrap();
         db.record_login(&other, &key(2), Some("G"), true).unwrap();
 
@@ -846,6 +1139,215 @@ mod tests {
         assert_eq!(totals.worlds_transferred, 2);
     }
 
+    /// Playtime lands on the console **and** on the account, and the account's
+    /// total is the sum of its consoles.
+    #[test]
+    fn playtime_is_counted_per_console_and_per_account() {
+        let db = Db::in_memory().unwrap();
+        let ctr = id(0x1111_1111);
+        let wiiu = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
+        db.record_login(&ctr, &key(1), Some("Grisu"), true).unwrap();
+        db.record_login(&wiiu, &key(2), Some("Grisu"), true).unwrap();
+
+        // Before any account, a console's total is its own.
+        db.add_playtime(&ctr, 600).unwrap();
+        assert_eq!(db.playtime_for(&ctr).unwrap(), 600);
+
+        let account = account_with(&db, "Grisu", "Grisu the Builder", &ctr);
+        db.link_identity(&wiiu, account.id).unwrap();
+        db.add_playtime(&wiiu, 1800).unwrap();
+
+        assert_eq!(db.stats_for(&ctr).unwrap().seconds_online, 600);
+        assert_eq!(db.stats_for(&wiiu).unwrap().seconds_online, 1800);
+        // Either console asks and gets the player's number, not its own.
+        assert_eq!(db.playtime_for(&ctr).unwrap(), 2400);
+        assert_eq!(db.playtime_for(&wiiu).unwrap(), 2400);
+        assert_eq!(db.totals().unwrap().seconds_played, 2400);
+
+        // And the server-wide split is by namespace.
+        assert_eq!(
+            db.playtime_by_platform().unwrap(),
+            vec![(Platform::Ctr, 600), (Platform::Cafe, 1800)]
+        );
+
+        // Nothing is credited for nothing.
+        db.add_playtime(&ctr, 0).unwrap();
+        db.add_playtime(&ctr, -5).unwrap();
+        assert_eq!(db.stats_for(&ctr).unwrap().seconds_online, 600);
+    }
+
+    /// A console whose counter row was never written -- claimed before this
+    /// table existed, or by any path that skipped the insert -- must still be
+    /// credited, not have its seconds land on nothing.
+    #[test]
+    fn playtime_creates_the_counter_row_it_needs() {
+        let db = Db::in_memory().unwrap();
+        let who = id(0x1111_1111);
+        db.record_login(&who, &key(1), None, true).unwrap();
+        db.raw(|conn| {
+            conn.execute(
+                "DELETE FROM play_stats WHERE platform = ?1 AND platform_id = ?2",
+                params![who.platform().tag(), who.id()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        db.add_playtime(&who, 90).unwrap();
+        assert_eq!(db.stats_for(&who).unwrap().seconds_online, 90);
+    }
+
+    /// **"Every console they have ever played on"**, which is what the profile
+    /// promises -- so unlinking one takes it off the account without erasing
+    /// the hours it played there.
+    #[test]
+    fn plays_on_survives_a_console_being_unlinked() {
+        let db = Db::in_memory().unwrap();
+        let ctr = id(0x1111_1111);
+        let wiiu = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
+        db.record_login(&ctr, &key(1), Some("Grisu"), true).unwrap();
+        db.record_login(&wiiu, &key(2), Some("Grisu on U"), true).unwrap();
+
+        let account = account_with(&db, "Grisu", "Grisu the Builder", &ctr);
+        db.link_identity(&wiiu, account.id).unwrap();
+
+        // A console appears as soon as it is linked, before it has played.
+        let played = db.consoles_played_on(account.id).unwrap();
+        assert_eq!(played.len(), 2);
+        assert!(played.iter().all(|p| p.seconds == 0 && p.still_linked));
+
+        db.add_playtime(&ctr, 600).unwrap();
+        db.add_playtime(&wiiu, 1800).unwrap();
+        db.unlink_identity(&wiiu, account.id).unwrap();
+
+        let played = db.consoles_played_on(account.id).unwrap();
+        assert_eq!(played.len(), 2, "the unlinked console is still in the history");
+        let gone = played
+            .iter()
+            .find(|p| p.platform_id == wiiu)
+            .expect("the Wii U is still listed");
+        assert_eq!(gone.seconds, 1800, "its hours are not erased");
+        assert!(!gone.still_linked, "but it is marked as no longer linked");
+        let kept = played.iter().find(|p| p.platform_id == ctr).unwrap();
+        assert!(kept.still_linked);
+
+        // **And the total still counts it.** Those hours were played; a total
+        // that dropped when an old console came off the account would be
+        // telling the player they had played less than they had. It is the sum
+        // of the list above it, which is the whole point.
+        assert_eq!(db.playtime_for(&ctr).unwrap(), 2400);
+        assert_eq!(played.iter().map(|p| p.seconds).sum::<i64>(), 2400);
+
+        // And the console it left keeps its own counter too, because that one
+        // is the console's rather than the account's.
+        assert_eq!(db.stats_for(&wiiu).unwrap().seconds_online, 1800);
+    }
+
+    /// An operator clearing an `identity` row -- the out-of-band recovery in
+    /// docs/identity.md -- must not silently reduce someone's hours. The
+    /// history has no foreign key to `identity` exactly so that it survives.
+    #[test]
+    fn hours_survive_the_console_row_being_deleted_outright() {
+        let db = Db::in_memory().unwrap();
+        let ctr = id(0x1111_1111);
+        let wiiu = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
+        db.record_login(&ctr, &key(1), None, true).unwrap();
+        db.record_login(&wiiu, &key(2), None, true).unwrap();
+        let account = account_with(&db, "Grisu", "Grisu", &ctr);
+        db.link_identity(&wiiu, account.id).unwrap();
+        db.add_playtime(&ctr, 600).unwrap();
+        db.add_playtime(&wiiu, 1800).unwrap();
+
+        db.raw(|conn| {
+            conn.execute(
+                "DELETE FROM identity WHERE platform = ?1 AND platform_id = ?2",
+                params![wiiu.platform().tag(), wiiu.id()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(db.playtime_for(&ctr).unwrap(), 2400, "the hours are still the player's");
+        let played = db.consoles_played_on(account.id).unwrap();
+        assert_eq!(played.len(), 2, "the deleted console is still listed");
+        let gone = played.iter().find(|p| p.platform_id == wiiu).unwrap();
+        assert_eq!(gone.seconds, 1800);
+        assert!(!gone.still_linked);
+        assert_eq!(gone.platform_name, None, "there is no row left to name it");
+    }
+
+    /// Linking a console must not look like it reset its hours: whatever it
+    /// played before it had an account comes with it.
+    #[test]
+    fn linking_a_console_brings_the_hours_it_already_played() {
+        let db = Db::in_memory().unwrap();
+        let who = id(0x1111_1111);
+        db.record_login(&who, &key(1), None, true).unwrap();
+        db.add_playtime(&who, 3600).unwrap();
+        assert_eq!(db.playtime_for(&who).unwrap(), 3600, "no account yet");
+
+        let account = account_with(&db, "Grisu", "Grisu", &who);
+        assert_eq!(db.playtime_for(&who).unwrap(), 3600, "linking changes nothing");
+        assert_eq!(db.consoles_played_on(account.id).unwrap()[0].seconds, 3600);
+
+        // Re-linking must not count them twice.
+        db.unlink_identity(&who, account.id).unwrap();
+        db.link_identity(&who, account.id).unwrap();
+        assert_eq!(db.playtime_for(&who).unwrap(), 3600);
+
+        // But hours played while it was off the account do come back with it.
+        db.unlink_identity(&who, account.id).unwrap();
+        db.add_playtime(&who, 900).unwrap();
+        // Off an account, a console answers with its own lifetime.
+        assert_eq!(db.playtime_for(&who).unwrap(), 4500);
+        db.link_identity(&who, account.id).unwrap();
+        assert_eq!(db.playtime_for(&who).unwrap(), 4500, "the 900 came back, once");
+        assert_eq!(db.consoles_played_on(account.id).unwrap()[0].seconds, 4500);
+    }
+
+    /// A console cannot carry hours onto a second account that the first one
+    /// has already counted.
+    #[test]
+    fn a_console_changing_hands_does_not_duplicate_its_hours() {
+        let db = Db::in_memory().unwrap();
+        let who = id(0x1111_1111);
+        let other = id(0x3333_3333);
+        db.record_login(&who, &key(1), None, true).unwrap();
+        db.record_login(&other, &key(3), None, true).unwrap();
+
+        let first = account_with(&db, "First", "First", &who);
+        db.add_playtime(&who, 1200).unwrap();
+        db.unlink_identity(&who, first.id).unwrap();
+
+        let second = account_with(&db, "Second", "Second", &other);
+        db.link_identity(&who, second.id).unwrap();
+
+        assert_eq!(db.playtime_for(&other).unwrap(), 0, "it brought nothing over");
+        let seller = db.consoles_played_on(first.id).unwrap();
+        assert_eq!(seller[0].seconds, 1200, "the first account keeps them");
+    }
+
+    /// Re-linking a console is not playing on it, so it must not look like a
+    /// session that just happened.
+    #[test]
+    fn relinking_a_console_does_not_backdate_when_it_last_played() {
+        let db = Db::in_memory().unwrap();
+        let who = id(0x1111_1111);
+        db.record_login(&who, &key(1), None, true).unwrap();
+        let account = account_with(&db, "Grisu", "Grisu", &who);
+        db.add_playtime(&who, 60).unwrap();
+        let before = db.consoles_played_on(account.id).unwrap()[0].clone();
+
+        db.unlink_identity(&who, account.id).unwrap();
+        db.link_identity(&who, account.id).unwrap();
+        let after = db.consoles_played_on(account.id).unwrap()[0].clone();
+
+        assert_eq!(after.seconds, before.seconds, "no seconds invented");
+        assert_eq!(after.last_played, before.last_played);
+        assert_eq!(after.first_played, before.first_played);
+        assert!(after.still_linked);
+    }
+
     /// Registration needs no console at all -- that is the whole point of the
     /// new flow.
     #[test]
@@ -894,6 +1396,36 @@ mod tests {
 
         assert!(db.verify_password_login("Grisu", "the first password").unwrap().is_none());
         assert!(db.verify_password_login("Grisu", "the second password").unwrap().is_some());
+    }
+
+    /// A `pc` identity has no key -- `record_password_login` never takes one --
+    /// and `bound_key` must read that as "nothing bound" rather than error on a
+    /// row whose `public_key` column is `NULL`.
+    #[test]
+    fn a_pc_login_has_no_key_and_bound_key_says_so() {
+        let db = Db::in_memory().unwrap();
+        let hash = crate::identity::password::hash("a good long password").unwrap();
+        let account = db
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash, None)
+            .unwrap();
+        let who = PlatformId::new(Platform::Pc, "grisu").unwrap();
+
+        assert_eq!(db.bound_key(&who).unwrap(), None, "nobody has logged in yet");
+
+        let first = db.record_password_login(&who, account.id).unwrap();
+        assert!(first.first_claim);
+        assert_eq!(first.account.map(|a| a.id), Some(account.id));
+        assert_eq!(
+            db.bound_key(&who).unwrap(),
+            None,
+            "a row now exists, but its public_key is NULL, not a key"
+        );
+
+        // Logging in again refreshes the row rather than claiming it a second
+        // time, and it stays pointed at the same account.
+        let second = db.record_password_login(&who, account.id).unwrap();
+        assert!(!second.first_claim);
+        assert_eq!(second.account.map(|a| a.id), Some(account.id));
     }
 
     #[test]

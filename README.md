@@ -5,7 +5,8 @@ to forward a port.
 
 It is built for the Minecraft ports in this account — today
 [3DAlpha](https://github.com/Grisu-FTP/3DAlpha), a Minecraft Alpha 1.1.2 client
-for the 3DS, and whatever follows it.
+for the 3DS, with **AlphaU** on the Wii U next. Both log in here, both appear in
+one directory, and a player who links both plays under one name.
 
 **It does not simulate a world.** No chunk, block or entity is ever parsed here.
 Consoles run the game; this process tells them where to find each other, holds a
@@ -22,6 +23,7 @@ online without ever opening it. That is the whole job.
 | **Relay** | For connections a hole punch cannot make — symmetric and carrier-grade NAT. Bounded, blind, and a last resort. |
 | **World sharing** | One console uploads a compressed world and gets a code; others download it with the code, even mid-upload. Deleted when the owner goes offline. Blind, like the relay. |
 | **Identity** | One player across platforms, with cross-play collisions made structurally impossible. |
+| **Playtime** | Counted by the server from its own clock while a console says it is in a world. Per console, per platform, and per player. |
 | **Website** | Stats, and the account settings where several consoles become one player. |
 
 ## The identity model in one screen
@@ -43,9 +45,23 @@ wrong key                                              ->  refused
 Collisions are prevented by namespacing rather than by hoping:
 
 ```
-3ds:000123456789   ≠   wiiu:000123456789      different platforms, different players
+3ds:000123456789   ≠   wiiu:0123456789        same principal ID, different players
 Steve#A1B2         ≠   Steve#C3D4             same name, different consoles
 ```
+
+The namespaces do not even have the same shape, and that was checked rather than
+assumed. wut exposes `nn::act::GetPrincipalId()` (a `uint32_t`) and **no
+friend-code conversion at all**, because a Wii U shows people an NNID string.
+So a `wiiu:` id is the bare principal ID — which loses nothing, as the 3DS's
+check byte never proved anything either.
+
+**A `wiiu:` id is one user, not one console.** The Wii U has several user slots
+(`GetNumOfAccounts`, and an `Ex(..., SlotNo)` twin on nearly every getter), so
+two people sharing one can each link it to their own account and keep their own
+hours. A slot with no NNID has no principal ID to take — `IsNetworkAccountEx`
+reports that, and NNIDs cannot be created any more — so it gets a second,
+device-scoped shape instead: `wiiu:u-<32 hex>`. The two cannot collide, because
+`u` is not a digit.
 
 Display names follow one rule: **the friend-list name until you link the console
 to an account, the account name afterwards, everywhere at once.**
@@ -103,6 +119,20 @@ src/web/        link codes, pages, routes
 src/db.rs       SQLite, one file
 ```
 
+## Hours played
+
+A console sends "I am still playing" every 5–10 seconds while the player is in a
+world. **It never says how long**, and the server credits the seconds since that
+console's previous ping from its own clock, capped at thirty. So sending the
+ping a thousand times in one instant is worth exactly what sending it once was,
+which is why there is no throttle on it — there is nothing to throttle for.
+
+The front page totals it, and breaks it down by platform. A profile shows
+**"Plays on"**: every console that player has ever played on, with the hours on
+each — including one they have since unlinked, which is marked as unlinked and
+**keeps counting toward the total**. Taking an old console off your account is
+not un-playing its hours, and the total has to add up to the list above it.
+
 ## Documentation
 
 - [docs/identity.md](docs/identity.md) — why the friend code cannot be verified,
@@ -116,11 +146,13 @@ src/db.rs       SQLite, one file
 
 ## State
 
-**155 tests pass. Nothing has run against a real console.** Every claim here about
-the 3DS side is read off devkitPro headers on the development machine and cited
-where it is made. The client half is 3DAlpha's, and has run against this server
-from that repository's host harness -- sessions, the relay and world sharing --
-but not yet from a console.
+**184 tests pass. Nothing has run against a real console.** Every claim here about
+the 3DS and the Wii U is read off devkitPro headers on the development machine
+(libctru and wut) and cited where it is made. The client half is 3DAlpha's, and
+has run against this server from that repository's host harness -- sessions, the
+relay and world sharing -- but not yet from a console. **AlphaU does not exist
+yet**; what is here is the namespace, the identity form, the per-platform
+counters and the wire vectors it will be checked against.
 
 The number worth watching once one does is the direct-connection percentage on the
 front page. If it is high, the punch strategy works and the relay is nearly free.

@@ -32,6 +32,11 @@ sent back out, deleted. Never decompress, parse or validate one here.
 - **Nothing without the magic gets a reply.** The server must never be a UDP
   reflector. This was a real bug caught by a test, not a hypothetical.
 - **Escape everything on the way into HTML.** Mii names are attacker-controlled.
+- **Playtime is measured, never reported.** A console sends `StillPlaying` and
+  nothing else; the seconds it is worth come from this server's clock, capped at
+  `PLAYTIME_MAX_STEP`. No message may ever carry a duration a console chose, and
+  the credit must stay bounded by the wall-clock time that really passed --
+  `pinging_faster_does_not_buy_a_single_second` is the test that says so.
 - **Schema changes are migrations, never edits.** Add an entry to `MIGRATIONS`
   with the next version; do not touch one that has shipped. `CREATE TABLE IF NOT
   EXISTS` silently skips an existing table and the next statement then fails on a
@@ -45,7 +50,7 @@ sent back out, deleted. Never decompress, parse or validate one here.
 ## Tests
 
 ```sh
-cargo test              # 156, all of them fast
+cargo test              # 184, all of them fast
 cargo clippy --all-targets
 ```
 
@@ -63,6 +68,18 @@ Name a test after the property it defends, not the function it calls —
 
 - NAT-PMP/PCP on the console side — belongs in the 3DAlpha repo; the gateway
   address is already available there via `NETOPT_ROUTING_TABLE`.
+- **AlphaU itself.** What is here is the `wiiu:` namespace, the platform labels,
+  the per-platform counters and the `kAcHelloWiiU`/`kAcHelloWiiULocal` vectors.
+  The console half does not exist. Two things about that namespace are
+  load-bearing and derived from wut rather than from memory, both written up in
+  docs/identity.md: **an id is one user, not one console** (a per-console
+  identity would lock the second person on a shared Wii U out of linking it),
+  and **a slot may have no NNID**, so `wiiu:` takes a device-scoped `u-<32 hex>`
+  shape as well as a principal ID. AlphaU picks the bytes behind `u-`; this
+  server only validates the shape.
+- The console-side `StillPlaying` ping and the "total hours played" the
+  `PlaytimeAck` carries for a port's own home screen. The server sends the
+  number; nothing reads it yet.
 - Friend lists: the table exists, nothing reads or writes it.
 - Copies over local wireless never touch this server and are not counted in
   "Worlds transferred"; only downloads on the transfer port are.
@@ -85,7 +102,8 @@ two implementations honest and both should be kept working:
   prints this encoder's bytes for every message, and the console's test suite
   asserts its own encoder produces them and its decoder reads them back. The
   transfer port's frames are in the same file. **Re-run it whenever
-  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.**
+  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 4; the
+  console's `link::kProtocol` has to follow before the two will speak.
 - `./build-host/3dalpha --online <server> host` and `... join <code>` in that
   repository drive two consoles through this server for real -- login,
   introduction, punch and a full session handshake; `... export <world dir>`

@@ -26,7 +26,14 @@ pub use msg::{ClientMsg, ServerMsg, MsgId};
 /// console that is on it rather than only from the website. 3 added
 /// `transfer_port` to `AuthOk`, so a console learns where world sharing is --
 /// and that it is off -- from the server it logged in to rather than guessing.
-pub const PROTOCOL: u16 = 3;
+/// 4 added `StillPlaying`/`PlaytimeAck`, which is how playtime is counted:
+/// the console says it is still in a world and the *server* decides what that
+/// is worth in seconds. 5 added `HelloPassword`, the `pc` build's login: a
+/// desktop identity has no Ed25519 key to stake, so it signs in with its
+/// account's username and password instead, straight through and with no
+/// link code. `AuthOk.key_fingerprint` became optional at the same time,
+/// since that login has none to show.
+pub const PROTOCOL: u16 = 5;
 
 /// Every datagram starts with this, so a stray packet on the port is dropped
 /// without being parsed. Four bytes: "ACMP".

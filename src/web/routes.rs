@@ -14,12 +14,12 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Deserialize;
 
-use crate::db::{Db, PlayStats};
+use crate::db::{Db, PlayStats, PlayedOn};
 use crate::identity::account::{
     clean_display_name, resolve_display_name, Account, DisplayName, Handle, Identity,
 };
 use crate::identity::password;
-use crate::identity::platform_id::PlatformId;
+use crate::identity::platform_id::{Platform, PlatformId};
 use crate::rendezvous::server::Rendezvous;
 use crate::web::linkcode::{self, Viewer};
 use crate::web::pages;
@@ -98,6 +98,7 @@ fn sign_in_and_redirect(token: &str, to: &str) -> Response {
 
 async fn home(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let totals = state.db.totals().unwrap_or_default();
+    let by_platform = state.db.playtime_by_platform().unwrap_or_default();
     let (sessions, relays) = {
         let r = state.rendezvous.lock().expect("rendezvous mutex poisoned");
         (r.directory.len(), r.relay.len())
@@ -105,7 +106,7 @@ async fn home(State(state): State<WebState>, headers: HeaderMap) -> Response {
     page(
         "Home",
         viewer(&state, &headers).is_some(),
-        pages::home(&totals, sessions, relays),
+        pages::home(&totals, &by_platform, sessions, relays),
     )
 }
 
@@ -331,6 +332,29 @@ fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<(Identity, PlayStats)>
         .collect()
 }
 
+/// "Plays on", for whichever kind of viewer this is.
+///
+/// An account reads its history table, which outlives a link. A bare console
+/// has no history to read and is its own single entry -- it cannot have played
+/// anywhere else, because without an account there is nothing tying two
+/// consoles together.
+fn played_on_for(state: &WebState, viewer: &Viewer, consoles: &[(Identity, PlayStats)]) -> Vec<PlayedOn> {
+    if let Some(account) = viewer.account {
+        return state.db.consoles_played_on(account).unwrap_or_default();
+    }
+    consoles
+        .iter()
+        .map(|(identity, stats)| PlayedOn {
+            platform_id: identity.platform_id.clone(),
+            platform_name: identity.platform_name.clone(),
+            seconds: stats.seconds_online,
+            first_played: 0,
+            last_played: 0,
+            still_linked: false,
+        })
+        .collect()
+}
+
 async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let viewer = match require_viewer(&state, &headers) {
         Ok(viewer) => viewer,
@@ -338,6 +362,7 @@ async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response 
     };
     let account = viewer.account.and_then(|id| state.db.account(id).ok().flatten());
     let consoles = consoles_for(&state, &viewer);
+    let played_on = played_on_for(&state, &viewer, &consoles);
 
     // With an account the name is the account's; without one it comes from
     // whichever console is signed in.
@@ -349,7 +374,11 @@ async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response 
         (None, Some((identity, _))) => resolve_display_name(identity, None),
         (None, None) => return Redirect::to("/login").into_response(),
     };
-    page("Profile", true, pages::profile(&name, account.as_ref(), &consoles))
+    page(
+        "Profile",
+        true,
+        pages::profile(&name, account.as_ref(), &consoles, &played_on),
+    )
 }
 
 fn settings_page(
@@ -511,6 +540,17 @@ async fn unlink_console(
         .any(|i| i.platform_id == target);
     if !owned {
         return settings_page(&state, &account, Some("That console is not yours."), None);
+    }
+    // A `pc` identity is the account's own handle -- unlinking it would only
+    // be undone by its next password login, which is confusing rather than
+    // useful. See docs/identity.md.
+    if target.platform() == Platform::Pc {
+        return settings_page(
+            &state,
+            &account,
+            Some("A desktop login is this account, not a console -- there is no binding to unlink."),
+            None,
+        );
     }
     match state.db.unlink_identity(&target, account.id) {
         Ok(()) => settings_after(&state, account.id, "Console unlinked."),

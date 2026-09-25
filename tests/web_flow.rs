@@ -11,7 +11,9 @@ use tower::ServiceExt;
 
 use alphacomputer::db::Db;
 use alphacomputer::identity::auth::PublicKey;
-use alphacomputer::identity::platform_id::{friend_code_for, Platform, PlatformId};
+use alphacomputer::identity::platform_id::{
+    friend_code_for, principal_id_string, Platform, PlatformId,
+};
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::web::linkcode;
 use alphacomputer::web::routes::{router, WebState};
@@ -78,9 +80,18 @@ impl Site {
 
     /// A console that has logged in over UDP and asked for a link code.
     fn console_code(&self, principal: u32, name: &str) -> (PlatformId, String) {
-        use ed25519_dalek::SigningKey;
         let code = format!("{:012}", friend_code_for(principal));
-        let id = PlatformId::new(Platform::Ctr, &code).unwrap();
+        self.code_for(PlatformId::new(Platform::Ctr, &code).unwrap(), principal, name)
+    }
+
+    /// The same, for a Wii U running AlphaU.
+    fn wii_u_code(&self, principal: u32, name: &str) -> (PlatformId, String) {
+        let id = PlatformId::new(Platform::Cafe, &principal_id_string(principal)).unwrap();
+        self.code_for(id, principal, name)
+    }
+
+    fn code_for(&self, id: PlatformId, principal: u32, name: &str) -> (PlatformId, String) {
+        use ed25519_dalek::SigningKey;
         let signing = SigningKey::from_bytes(&[(principal & 0xFF) as u8; 32]);
         let key = PublicKey::from_bytes(signing.verifying_key().as_bytes()).unwrap();
         self.db.record_login(&id, &key, Some(name), true).unwrap();
@@ -379,4 +390,101 @@ async fn a_link_code_cannot_be_reused_to_link_a_second_account() {
         .post("/settings/link", &format!("code={code}"), Some(&second))
         .await;
     assert!(body.contains("already been used"), "{body}");
+}
+
+/// **"Plays on", through the real router.** Two consoles on one account, one of
+/// them a Wii U, and the list still names the one that has been unlinked --
+/// which is what "every console they have ever played on" has to mean.
+#[tokio::test]
+async fn a_profile_lists_every_console_the_player_has_played_on() {
+    let site = Site::new();
+    let (_, _, token) = site.post("/register", GOOD, None).await;
+    let token = token.expect("registering signs you in");
+
+    let (ctr, ctr_code) = site.console_code(0x1111_1111, "Grisu");
+    let (wiiu, wiiu_code) = site.wii_u_code(0x2222_2222, "GrisuOnU");
+    for code in [&ctr_code, &wiiu_code] {
+        let (status, body, _) = site
+            .post("/settings/link", &format!("code={code}"), Some(&token))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    // Playtime as the server would have credited it: two hours and half an hour.
+    site.db.add_playtime(&ctr, 7200).unwrap();
+    site.db.add_playtime(&wiiu, 1800).unwrap();
+
+    let (_, body, _) = site.get("/me", Some(&token)).await;
+    assert!(body.contains("Plays on"), "{body}");
+    assert!(body.contains("Nintendo 3DS (2.0 h)"), "{body}");
+    assert!(body.contains("Wii U (0.5 h)"), "{body}");
+    assert!(body.contains(&ctr.pretty()), "{body}");
+    assert!(body.contains(&wiiu.pretty()), "{body}");
+    assert!(body.contains(r#"Hours played</th><td class="num">2.5<"#), "{body}");
+
+    // Unlink the Wii U. It stops playing under this account and keeps its hours.
+    let (status, body, _) = site
+        .post(
+            "/settings/unlink",
+            &format!("identity={}", wiiu.canonical().replace(':', "%3A")),
+            Some(&token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Console unlinked."), "{body}");
+
+    let (_, body, _) = site.get("/me", Some(&token)).await;
+    assert!(body.contains(&wiiu.pretty()), "still listed: {body}");
+    assert!(body.contains("unlinked"), "and marked as gone: {body}");
+    assert!(body.contains("Wii U (0.5 h)"), "with its hours: {body}");
+    // **And the total still counts them.** It has to add up to the list above
+    // it: taking an old console off your account is not un-playing its hours.
+    assert!(body.contains(r#"Hours played</th><td class="num">2.5<"#), "{body}");
+}
+
+/// A `pc` identity is the account's own handle, not a console bound to it --
+/// see docs/identity.md -- so the website's unlink button must refuse one
+/// rather than doing something its next password login would just undo.
+#[tokio::test]
+async fn a_pc_login_cannot_be_unlinked_from_the_website() {
+    let site = Site::new();
+    let (_, _, token) = site.post("/register", GOOD, None).await;
+    let token = token.expect("registering signs you in");
+    let account = site.db.account_by_handle("Grisu").unwrap().unwrap();
+
+    let pc = PlatformId::new(Platform::Pc, "grisu").unwrap();
+    site.db.record_password_login(&pc, account.id).unwrap();
+
+    let (status, body, _) = site
+        .post("/settings/unlink", &format!("identity={}", pc.canonical().replace(':', "%3A")), Some(&token))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("no binding to unlink"), "{body}");
+    assert!(
+        site.db.identity(&pc).unwrap().unwrap().account.is_some(),
+        "still linked -- nothing was undone"
+    );
+}
+
+/// The front page counts the hours, and splits them by platform once there is
+/// more than one platform to split.
+#[tokio::test]
+async fn the_front_page_reports_hours_played_per_platform() {
+    let site = Site::new();
+
+    let (status, body, _) = site.get("/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(r#"Total hours played</th><td class="num">0.0<"#), "{body}");
+    assert!(!body.contains("Hours by platform"), "nothing played yet: {body}");
+
+    let (ctr, _) = site.console_code(0x1111_1111, "Grisu");
+    let (wiiu, _) = site.wii_u_code(0x2222_2222, "GrisuOnU");
+    site.db.add_playtime(&ctr, 3600).unwrap();
+    site.db.add_playtime(&wiiu, 1800).unwrap();
+
+    let (_, body, _) = site.get("/", None).await;
+    assert!(body.contains(r#"Total hours played</th><td class="num">1.5<"#), "{body}");
+    assert!(body.contains("Hours by platform"), "{body}");
+    assert!(body.contains("3DAlpha"), "{body}");
+    assert!(body.contains("AlphaU"), "{body}");
 }

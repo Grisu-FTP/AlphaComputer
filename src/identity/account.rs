@@ -271,7 +271,7 @@ pub fn can_link(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::platform_id::{friend_code_for, Platform};
+    use crate::identity::platform_id::{friend_code_for, principal_id_string, Platform};
 
     fn ctr(principal: u32) -> PlatformId {
         let code = format!("{:012}", friend_code_for(principal));
@@ -349,13 +349,16 @@ mod tests {
         );
     }
 
-    /// A tag must depend on the namespace, not only the number -- otherwise the
-    /// same friend code on two platforms would produce the same label.
+    /// A tag must depend on the namespace, not only the number -- otherwise a
+    /// 3DS and a Wii U carrying the same principal ID would produce the same
+    /// label.
     #[test]
     fn tags_differ_across_platforms_for_the_same_number() {
-        let code = format!("{:012}", friend_code_for(0x0042_4242));
-        let ctr_id = PlatformId::new(Platform::Ctr, &code).unwrap();
-        let cafe_id = PlatformId::new(Platform::Cafe, &code).unwrap();
+        let principal = 0x0042_4242;
+        let ctr_id =
+            PlatformId::new(Platform::Ctr, &format!("{:012}", friend_code_for(principal))).unwrap();
+        let cafe_id = PlatformId::new(Platform::Cafe, &principal_id_string(principal)).unwrap();
+        assert_eq!(ctr_id.principal_id(), cafe_id.principal_id());
         assert_ne!(disambiguator(&ctr_id), disambiguator(&cafe_id));
     }
 

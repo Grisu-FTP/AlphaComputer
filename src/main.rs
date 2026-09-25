@@ -133,6 +133,12 @@ async fn main() -> Result<()> {
 
     tokio::signal::ctrl_c().await.ok();
     tracing::info!("shutting down");
+    // Before the tasks go, so the seconds consoles are part-way through are
+    // written rather than lost with the peers holding them.
+    rendezvous
+        .lock()
+        .expect("rendezvous mutex poisoned")
+        .flush_all_playtime();
     control_task.abort();
     relay_task.abort();
     sweep_task.abort();

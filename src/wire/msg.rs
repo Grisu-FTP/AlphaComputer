@@ -13,6 +13,11 @@ pub const MAX_CANDIDATES: usize = 4;
 pub const JOIN_CODE_LEN: usize = 6;
 pub const LINK_CODE_LEN: usize = 8;
 pub const TOKEN_LEN: usize = 16;
+/// Long enough for any password `identity::password` will hash -- see its
+/// `MAX_LEN` -- while keeping a login datagram nowhere near `MAX_DATAGRAM`.
+/// A player typing more than this into a game client is not the case this
+/// bound is for.
+pub const MAX_PASSWORD: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -22,8 +27,15 @@ pub enum MsgId {
     Auth = 0x03,
     AuthOk = 0x04,
     AuthFail = 0x05,
+    /// The `pc` build's login. **No Ed25519 key, no challenge round trip**: a
+    /// desktop identity has nothing else to stake, so its account's password
+    /// is checked fresh right here, the same way the website does it. Protocol
+    /// 5. See `docs/identity.md`.
+    HelloPassword = 0x06,
     Keepalive = 0x10,
     KeepaliveAck = 0x11,
+    StillPlaying = 0x12,
+    PlaytimeAck = 0x13,
     HostSession = 0x20,
     SessionOpened = 0x21,
     CloseSession = 0x22,
@@ -49,8 +61,11 @@ impl MsgId {
             0x03 => Auth,
             0x04 => AuthOk,
             0x05 => AuthFail,
+            0x06 => HelloPassword,
             0x10 => Keepalive,
             0x11 => KeepaliveAck,
+            0x12 => StillPlaying,
+            0x13 => PlaytimeAck,
             0x20 => HostSession,
             0x21 => SessionOpened,
             0x22 => CloseSession,
@@ -135,7 +150,29 @@ pub enum ClientMsg {
         signature: [u8; 64],
         platform_name: Option<String>,
     },
+    /// **The `pc` build's whole login, in one message.** No public key, no
+    /// `Challenge`, no separate `Auth` -- the account's password is the
+    /// credential, checked fresh right here exactly as `verify_password_login`
+    /// checks it on the website, and the reply is `AuthOk` or `AuthFail`
+    /// directly. `identity` is a `pc:<handle>` account handle -- see
+    /// `docs/identity.md`.
+    HelloPassword {
+        protocol: u16,
+        handle: String,
+        password: String,
+    },
     Keepalive {
+        token: [u8; TOKEN_LEN],
+    },
+    /// **"I am in a world right now."** Sent every few seconds while the player
+    /// is actually playing, which is what separates playtime from sitting in
+    /// the online menu -- a `Keepalive` says the console is reachable, this
+    /// says it is being played.
+    ///
+    /// It carries no duration, and that is the point: **the server times it.**
+    /// A console cannot ask to be credited an hour, because nothing it sends
+    /// says how long. See `Rendezvous::on_still_playing`.
+    StillPlaying {
         token: [u8; TOKEN_LEN],
     },
     HostSession {
@@ -193,8 +230,18 @@ impl ClientMsg {
                 w.bytes(signature).opt_string(platform_name.as_deref(), MAX_NAME);
                 w
             }
+            ClientMsg::HelloPassword { protocol, handle, password } => {
+                let mut w = Writer::open(MsgId::HelloPassword as u8);
+                w.u16(*protocol).string(handle, MAX_NAME).string(password, MAX_PASSWORD);
+                w
+            }
             ClientMsg::Keepalive { token } => {
                 let mut w = Writer::open(MsgId::Keepalive as u8);
+                w.bytes(token);
+                w
+            }
+            ClientMsg::StillPlaying { token } => {
+                let mut w = Writer::open(MsgId::StillPlaying as u8);
                 w.bytes(token);
                 w
             }
@@ -266,7 +313,21 @@ impl ClientMsg {
                 signature: r.array::<64>()?,
                 platform_name: r.opt_string(MAX_NAME)?,
             },
+            MsgId::HelloPassword => {
+                let protocol = r.u16()?;
+                // Same rule as `Hello`: a version mismatch must not be parsed
+                // with this version's field layout.
+                if protocol != PROTOCOL {
+                    return Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: protocol });
+                }
+                ClientMsg::HelloPassword {
+                    protocol,
+                    handle: r.string(MAX_NAME)?,
+                    password: r.string(MAX_PASSWORD)?,
+                }
+            }
             MsgId::Keepalive => ClientMsg::Keepalive { token: r.array()? },
+            MsgId::StillPlaying => ClientMsg::StillPlaying { token: r.array()? },
             MsgId::HostSession => ClientMsg::HostSession {
                 token: r.array()?,
                 world_name: r.string(MAX_NAME)?,
@@ -316,7 +377,9 @@ pub enum ServerMsg {
         /// key fingerprint once, so a player has something to compare against
         /// if the identity is ever disputed.
         first_claim: bool,
-        key_fingerprint: String,
+        /// `None` for a `pc` login: there is no key to fingerprint when the
+        /// password itself was the credential just checked.
+        key_fingerprint: Option<String>,
         /// The TCP port world sharing listens on, on the same host the console
         /// reached this one at; 0 when this server does not share worlds.
         /// Protocol 3. See `docs/transfer.md`.
@@ -327,6 +390,17 @@ pub enum ServerMsg {
     },
     KeepaliveAck {
         reflexive: SocketAddr,
+    },
+    /// The answer to `StillPlaying`. `credited_s` is what that ping was worth
+    /// -- **the server's number, not the console's** -- and `total_s` is the
+    /// player's lifetime seconds, across every console on their account, so a
+    /// port can show "total hours played" without asking a second question.
+    ///
+    /// `credited_s` is zero for the first ping of a stretch, and after a gap
+    /// long enough that the console was clearly not playing through it.
+    PlaytimeAck {
+        credited_s: u16,
+        total_s: u32,
     },
     SessionOpened {
         session_id: u64,
@@ -388,7 +462,7 @@ impl ServerMsg {
                     .string(display_name, MAX_NAME)
                     .opt_string(account_handle.as_deref(), MAX_NAME)
                     .bool(*first_claim)
-                    .string(key_fingerprint, 32)
+                    .opt_string(key_fingerprint.as_deref(), 32)
                     .u16(*transfer_port);
                 w
             }
@@ -400,6 +474,11 @@ impl ServerMsg {
             ServerMsg::KeepaliveAck { reflexive } => {
                 let mut w = Writer::open(MsgId::KeepaliveAck as u8);
                 w.addr(*reflexive);
+                w
+            }
+            ServerMsg::PlaytimeAck { credited_s, total_s } => {
+                let mut w = Writer::open(MsgId::PlaytimeAck as u8);
+                w.u16(*credited_s).u32(*total_s);
                 w
             }
             ServerMsg::SessionOpened { session_id, join_code } => {
@@ -471,11 +550,15 @@ impl ServerMsg {
                 display_name: r.string(MAX_NAME)?,
                 account_handle: r.opt_string(MAX_NAME)?,
                 first_claim: r.bool()?,
-                key_fingerprint: r.string(32)?,
+                key_fingerprint: r.opt_string(32)?,
                 transfer_port: r.u16()?,
             },
             MsgId::AuthFail => ServerMsg::AuthFail { reason: r.string(MAX_REASON)? },
             MsgId::KeepaliveAck => ServerMsg::KeepaliveAck { reflexive: r.addr()? },
+            MsgId::PlaytimeAck => ServerMsg::PlaytimeAck {
+                credited_s: r.u16()?,
+                total_s: r.u32()?,
+            },
             MsgId::SessionOpened => ServerMsg::SessionOpened {
                 session_id: r.u64()?,
                 join_code: r.string(JOIN_CODE_LEN)?,
@@ -538,7 +621,13 @@ mod tests {
             },
             ClientMsg::Auth { signature: [9; 64], platform_name: Some("Grisu".into()) },
             ClientMsg::Auth { signature: [0; 64], platform_name: None },
+            ClientMsg::HelloPassword {
+                protocol: PROTOCOL,
+                handle: "Grisu".into(),
+                password: "correct horse battery staple".into(),
+            },
             ClientMsg::Keepalive { token: [1; TOKEN_LEN] },
+            ClientMsg::StillPlaying { token: [1; TOKEN_LEN] },
             ClientMsg::HostSession {
                 token: [2; TOKEN_LEN],
                 world_name: "New World".into(),
@@ -574,11 +663,21 @@ mod tests {
                 display_name: "Grisu".into(),
                 account_handle: Some("grisu".into()),
                 first_claim: true,
-                key_fingerprint: "abcd-ef01-2345-6789".into(),
+                key_fingerprint: Some("abcd-ef01-2345-6789".into()),
                 transfer_port: 7719,
+            },
+            ServerMsg::AuthOk {
+                token: [4; TOKEN_LEN],
+                display_name: "Grisu the Builder".into(),
+                account_handle: Some("Grisu".into()),
+                first_claim: false,
+                // A `pc` login: no key, so nothing to fingerprint.
+                key_fingerprint: None,
+                transfer_port: 0,
             },
             ServerMsg::AuthFail { reason: "already bound to a different key".into() },
             ServerMsg::KeepaliveAck { reflexive: addr("[2001:db8::5]:9000") },
+            ServerMsg::PlaytimeAck { credited_s: 8, total_s: 123_456 },
             ServerMsg::SessionOpened { session_id: 7, join_code: "PIGLIN".into() },
             ServerMsg::SessionList {
                 sessions: vec![SessionInfo {
@@ -623,6 +722,18 @@ mod tests {
     fn a_protocol_mismatch_is_refused_at_hello() {
         let mut w = Writer::open(MsgId::Hello as u8);
         w.u16(PROTOCOL + 1).string("3ds:000123456789", MAX_ID).bytes(&[0u8; 32]);
+        let bytes = w.finish().unwrap();
+        assert_eq!(
+            ClientMsg::decode(&bytes),
+            Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: PROTOCOL + 1 })
+        );
+    }
+
+    /// `HelloPassword` is the `pc` build's `Hello`, and follows the same rule.
+    #[test]
+    fn a_protocol_mismatch_is_refused_at_hello_password() {
+        let mut w = Writer::open(MsgId::HelloPassword as u8);
+        w.u16(PROTOCOL + 1).string("Grisu", MAX_NAME).string("hunter2", MAX_PASSWORD);
         let bytes = w.finish().unwrap();
         assert_eq!(
             ClientMsg::decode(&bytes),
