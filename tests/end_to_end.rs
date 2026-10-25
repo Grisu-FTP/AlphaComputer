@@ -49,6 +49,13 @@ impl Console {
         Self::with_identity(id, addr, name, seed)
     }
 
+    /// A Switch user, for AlphaSwitch: `switch:u-<32 hex>`, a hash of the local
+    /// account the port computes -- see `identity/platform_id.rs`.
+    fn switch(tag: u8, addr: &str, name: &str, seed: u8) -> Self {
+        let id = PlatformId::new(Platform::Nx, &wii_u_user_id(&[tag; 16])).unwrap();
+        Self::with_identity(id, addr, name, seed)
+    }
+
     fn with_identity(identity: PlatformId, addr: &str, name: &str, seed: u8) -> Self {
         Self {
             identity,
@@ -987,6 +994,46 @@ fn logging_in_again_does_not_drop_the_seconds_the_old_login_held() {
 }
 
 // ------------------------------------------------------- the Wii U namespace
+
+/// AlphaSwitch, meeting 3DAlpha and AlphaU. A Switch and a Wii U whose hashed
+/// ids hold the same bytes are two players, and a Switch can host for a 3DS.
+#[test]
+fn a_switch_user_is_its_own_player_and_can_be_found_by_a_3ds() {
+    let now = Instant::now();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let mut server = Rendezvous::new(Arc::clone(&db), 64, 8, true, None);
+
+    let mut ctr = Console::new(0x0042_4242, "198.51.100.10:50000", "Grisu", 1);
+    let mut nx = Console::switch(0x77, "203.0.113.20:60000", "Grisu", 2);
+    let mut wiiu = Console::wii_u_local(0x77, "192.0.2.30:52000", "Grisu", 3);
+    assert_ne!(nx.identity, wiiu.identity, "same bytes, different namespace");
+    assert!(wiiu.log_in(&mut server, now).0, "the Wii U claims wiiu:");
+
+    assert!(ctr.log_in(&mut server, now).0, "the 3DS claims 3ds:");
+    assert!(nx.log_in(&mut server, now).0, "the Switch claims switch:");
+    assert_eq!(server.peer_count(), 3);
+
+    let open = ClientMsg::HostSession {
+        token: nx.token,
+        world_name: "Switch World".into(),
+        game: "switch".into(),
+        max_players: 4,
+        locked: false,
+        local_addr: None,
+    }
+    .encode()
+    .unwrap();
+    let out = server.handle(nx.addr, &open, now);
+    assert!(matches!(out[0].msg, ServerMsg::SessionOpened { .. }), "{:?}", out[0].msg);
+
+    let list = ClientMsg::ListSessions { token: ctr.token, game: None }.encode().unwrap();
+    let out = server.handle(ctr.addr, &list, now);
+    let ServerMsg::SessionList { sessions } = &out[0].msg else {
+        panic!("expected a session list");
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].game, "switch", "a player sees what they are joining");
+}
 
 /// AlphaU, meeting 3DAlpha. Two consoles carrying the **same principal ID** on
 /// different platforms are two players, and the punch introduces them normally

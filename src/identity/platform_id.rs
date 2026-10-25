@@ -39,6 +39,27 @@
 //! takes [two shapes](canonical_wii_u_id), told apart by their first character
 //! and unable to collide. Neither is a credential; as everywhere here, the
 //! Ed25519 key is the identity and the id is only its label.
+//!
+//! **A Switch title cannot read its friend code**, so `switch:` has two shapes
+//! and the common one is not a friend code. The AlphaSwitch port checked libnx
+//! (`acc.h`, `friends.h`, `friends_la.h`): nothing returns the friend code or
+//! the network service account id it comes from; that id appears only as an
+//! *input* to applets. (`FriendsUserSetting.friend_code` is declared, but a
+//! title is not given the service that fills it.) What a title can read is the
+//! local `AccountUid`, 128 bits per user per console. So the port sends
+//! `switch:u-<32 hex>`, a hash of that, and this server validates the shape and
+//! nothing about where the bytes came from -- the derivation is the port's,
+//! written up in AlphaSwitch's `docs/switch-identity.md`.
+//!
+//! Because an `AccountUid` is per console, **the same Nintendo account on two
+//! Switches is two identities**, and two profiles on one Switch are two more.
+//! Linking them to one account is the supported route, as for the Wii U.
+//!
+//! `switch:<12 digits>` is **reserved** for the day a title can read a friend
+//! code. It is accepted now and carries no checksum, because nothing documents
+//! one. The user can have a friend code reissued
+//! (`friend_code_next_issuable_time`), so if it ever is used it is a label that
+//! can change, never a key.
 
 use std::fmt;
 use std::str::FromStr;
@@ -60,6 +81,10 @@ pub enum Platform {
     Cafe,
     /// A desktop build. The ID is an account handle, not a console number.
     Pc,
+    /// Nintendo Switch, for AlphaSwitch. One **user on one console**: the ID is
+    /// a device-scoped `u-...` hash of the local account, or -- reserved, never
+    /// sent yet -- a 12-digit friend code. See the module header.
+    Nx,
 }
 
 impl Platform {
@@ -69,6 +94,7 @@ impl Platform {
             Platform::Ctr => "3ds",
             Platform::Cafe => "wiiu",
             Platform::Pc => "pc",
+            Platform::Nx => "switch",
         }
     }
 
@@ -77,13 +103,14 @@ impl Platform {
             "3ds" => Some(Platform::Ctr),
             "wiiu" => Some(Platform::Cafe),
             "pc" => Some(Platform::Pc),
+            "switch" => Some(Platform::Nx),
             _ => None,
         }
     }
 
     /// Every namespace, so that a migration or an admin page can enumerate
     /// them without a hand-maintained second list going stale.
-    pub const ALL: [Platform; 3] = [Platform::Ctr, Platform::Cafe, Platform::Pc];
+    pub const ALL: [Platform; 4] = [Platform::Ctr, Platform::Cafe, Platform::Pc, Platform::Nx];
 
     /// The console's name, for a page a person reads. The tag is the key and
     /// stays the key; this is the label beside it.
@@ -92,6 +119,7 @@ impl Platform {
             Platform::Ctr => "Nintendo 3DS",
             Platform::Cafe => "Wii U",
             Platform::Pc => "PC",
+            Platform::Nx => "Nintendo Switch",
         }
     }
 
@@ -102,6 +130,7 @@ impl Platform {
             Platform::Ctr => "3DAlpha",
             Platform::Cafe => "AlphaU",
             Platform::Pc => "the desktop build",
+            Platform::Nx => "AlphaSwitch",
         }
     }
 }
@@ -130,6 +159,15 @@ pub enum IdError {
         "a Wii U user id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters"
     )]
     WiiUUserId,
+    #[error(
+        "a Switch id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters, \
+         or a 12-digit friend code optionally written SW-1234-5678-9012 (got {0} digits)"
+    )]
+    SwitchCodeLength(usize),
+    #[error("a Switch user id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters")]
+    SwitchUserId,
+    #[error("a Switch friend code is decimal digits only")]
+    SwitchCodeNotNumeric,
     #[error("a 3DS friend code is decimal digits only")]
     FriendCodeNotNumeric,
     #[error("friend code checksum does not match its principal ID")]
@@ -154,7 +192,8 @@ pub const MAX_ID_LEN: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PlatformId {
     platform: Platform,
-    /// Canonical form: 12 digits for `3ds`, 10 for `wiiu`, lowercase for `pc`.
+    /// Canonical form: 12 digits for `3ds`, 10 for `wiiu`, lowercase for `pc`;
+    /// `switch` is `u-<32 hex>` or 12 digits.
     id: String,
 }
 
@@ -166,6 +205,7 @@ impl PlatformId {
             Platform::Ctr => canonical_friend_code(raw)?,
             Platform::Cafe => canonical_wii_u_id(raw)?,
             Platform::Pc => canonical_handle(raw)?,
+            Platform::Nx => canonical_switch_id(raw)?,
         };
         Ok(Self { platform, id })
     }
@@ -191,7 +231,9 @@ impl PlatformId {
             // `None` for the device-scoped form, which has no principal ID
             // behind it -- that is the whole reason it exists.
             Platform::Cafe => self.id.parse().ok(),
-            Platform::Pc => None,
+            // Not a principal ID: neither Switch shape has a 32-bit number
+            // behind it.
+            Platform::Pc | Platform::Nx => None,
         }
     }
 
@@ -210,7 +252,12 @@ impl PlatformId {
             Platform::Ctr => {
                 format!("{}-{}-{}", &self.id[0..4], &self.id[4..8], &self.id[8..12])
             }
-            Platform::Cafe | Platform::Pc => self.id.clone(),
+            // `SW-1234-5678-9012`, how the Switch prints a friend code. The
+            // hashed form has no printed equivalent and is shown as itself.
+            Platform::Nx if self.id.len() == 12 => {
+                format!("SW-{}-{}-{}", &self.id[0..4], &self.id[4..8], &self.id[8..12])
+            }
+            Platform::Nx | Platform::Cafe | Platform::Pc => self.id.clone(),
         }
     }
 }
@@ -256,6 +303,58 @@ fn canonical_friend_code(raw: &str) -> Result<String, IdError> {
     let claimed = (value >> 32) as u8;
     if claimed != friend_code_checksum(principal) {
         return Err(IdError::FriendCodeChecksum);
+    }
+    Ok(digits)
+}
+
+/// A Switch identity, in either of the two shapes `switch:` allows.
+///
+/// ```text
+/// switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40   a hash of the local AccountUid
+/// switch:123456789012                         reserved: a friend code
+/// ```
+///
+/// Told apart by the first character, as `wiiu:`'s are, so they cannot collide.
+fn canonical_switch_id(raw: &str) -> Result<String, IdError> {
+    // Folded first so `U-ABCD` and `u-abcd` are one id.
+    let folded = raw.trim().to_ascii_lowercase();
+    match folded.strip_prefix(WII_U_USER_PREFIX) {
+        Some(hex) => {
+            if hex.len() != WII_U_USER_HEX || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(IdError::SwitchUserId);
+            }
+            Ok(folded)
+        }
+        None => canonical_switch_code(&folded),
+    }
+}
+
+/// The reserved friend-code shape: accepts `SW-1234-5678-9012`,
+/// `sw 1234 5678 9012` and `123456789012` alike, and returns the 12-digit form.
+///
+/// **No checksum, on purpose**: nothing documents one (see the module header)
+/// and this server does not make one up. The `SW` is stripped only as a
+/// prefix, so a letter in the middle of the digits is still an error.
+fn canonical_switch_code(raw: &str) -> Result<String, IdError> {
+    let trimmed = raw.trim();
+    let body = match trimmed.get(..2) {
+        Some(head) if head.eq_ignore_ascii_case("sw") => &trimmed[2..],
+        _ => trimmed,
+    };
+    let digits: String = body
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '_'))
+        .collect();
+    if digits.is_empty() {
+        return Err(IdError::Empty);
+    }
+    // Checked before the length so a long run of junk reports what is wrong
+    // with it, and the length never reflects bytes that are not digits.
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(IdError::SwitchCodeNotNumeric);
+    }
+    if digits.len() != 12 {
+        return Err(IdError::SwitchCodeLength(digits.len()));
     }
     Ok(digits)
 }
@@ -381,6 +480,8 @@ pub const WII_U_USER_PREFIX: &str = "u-";
 /// How many hex characters follow [`WII_U_USER_PREFIX`]: 16 bytes.
 pub const WII_U_USER_HEX: usize = 32;
 
+/// The `switch` user id has the same shape as the Wii U's, so it reuses these.
+///
 /// The device-scoped `wiiu` id for a slot with no NNID.
 ///
 /// **This server does not say where the 16 bytes come from** -- it validates a
@@ -606,5 +707,79 @@ mod tests {
             assert!(!p.port_name().is_empty(), "{p} has no port name");
         }
         assert_eq!(Platform::Cafe.port_name(), "AlphaU");
+        assert_eq!(Platform::Nx.port_name(), "AlphaSwitch");
+    }
+
+    #[test]
+    fn a_switch_friend_code_is_the_same_player_however_it_is_typed() {
+        let canonical = PlatformId::new(Platform::Nx, "123456789012").unwrap();
+        for typed in ["SW-1234-5678-9012", "sw 1234 5678 9012", " 1234-5678-9012 "] {
+            assert_eq!(PlatformId::new(Platform::Nx, typed).unwrap(), canonical, "{typed}");
+        }
+        assert_eq!(canonical.canonical(), "switch:123456789012");
+        assert_eq!(canonical.pretty(), "SW-1234-5678-9012");
+        assert_eq!(canonical.canonical().parse::<PlatformId>().unwrap(), canonical);
+        assert_eq!(canonical.principal_id(), None);
+    }
+
+    #[test]
+    fn a_malformed_switch_friend_code_is_refused() {
+        for (bad, why) in [
+            ("", IdError::Empty),
+            ("SW-", IdError::Empty),
+            ("SW-1234-5678-901", IdError::SwitchCodeLength(11)),
+            ("1234567890123", IdError::SwitchCodeLength(13)),
+            ("SW-1234-56x8-9012", IdError::SwitchCodeNotNumeric),
+            ("ZZ-1234-5678-9012", IdError::SwitchCodeNotNumeric),
+        ] {
+            assert_eq!(PlatformId::new(Platform::Nx, bad), Err(why), "{bad:?}");
+        }
+    }
+
+    /// The shape AlphaSwitch actually sends, verbatim from its spec.
+    #[test]
+    fn a_switch_user_id_is_accepted_and_folded() {
+        let sent = "u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40";
+        let id = PlatformId::new(Platform::Nx, sent).unwrap();
+        assert_eq!(id.canonical(), format!("switch:{sent}"));
+        assert_eq!(id.canonical().parse::<PlatformId>().unwrap(), id);
+        assert_eq!(PlatformId::new(Platform::Nx, &sent.to_uppercase()).unwrap(), id);
+        assert_eq!(id.pretty(), sent, "the hash has no printed form");
+        assert_eq!(id.principal_id(), None);
+    }
+
+    #[test]
+    fn a_malformed_switch_user_id_is_refused() {
+        for bad in [
+            "u-",
+            "u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e4",   // 31 hex
+            "u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e400", // 33 hex
+            "u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e4g",  // not hex
+        ] {
+            assert_eq!(PlatformId::new(Platform::Nx, bad), Err(IdError::SwitchUserId), "{bad}");
+        }
+    }
+
+    /// Same bytes, different console family: different players.
+    #[test]
+    fn a_switch_user_id_and_a_wii_u_one_with_the_same_bytes_are_two_players() {
+        let bytes = wii_u_user_id(&[0x5a; 16]);
+        let nx = PlatformId::new(Platform::Nx, &bytes).unwrap();
+        let cafe = PlatformId::new(Platform::Cafe, &bytes).unwrap();
+        assert_eq!(nx.id(), cafe.id());
+        assert_ne!(nx, cafe);
+    }
+
+    /// The same twelve digits on a 3DS and on a Switch are two players, and a
+    /// Switch code is not held to the 3DS checksum.
+    #[test]
+    fn a_switch_code_and_a_3ds_code_with_the_same_digits_are_two_players() {
+        let code = format!("{:012}", friend_code_for(0x0042_4242));
+        let ctr = PlatformId::new(Platform::Ctr, &code).unwrap();
+        let nx = PlatformId::new(Platform::Nx, &code).unwrap();
+        assert_ne!(ctr, nx);
+        assert_ne!(ctr.canonical(), nx.canonical());
+        assert!(PlatformId::new(Platform::Nx, "123456789012").is_ok());
+        assert!(PlatformId::new(Platform::Ctr, "123456789012").is_err());
     }
 }

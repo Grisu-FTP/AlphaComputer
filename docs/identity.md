@@ -77,6 +77,37 @@ The primary key is `(platform, platform_id)`, never the number alone.
 `the_same_principal_on_two_consoles_is_two_players` is a test rather than a
 comment.
 
+### What a Switch identity actually is
+
+The first draft of this namespace was the profile's friend code. **That is not
+possible**, and the AlphaSwitch port found out by checking libnx's `acc.h`,
+`friends.h` and `friends_la.h`: no call returns the friend code or the network
+service account id it derives from (the id appears only as an *input* to
+applets). `FriendsUserSetting.friend_code` is declared, but a title is not
+given the service that fills it. What a title can read is the local
+`AccountUid`: 128 bits, one per user per console.
+
+So `switch:` takes two shapes, told apart by the first character:
+
+```
+switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40   SHA-512("AlphaSwitch switch user id v1" || AccountUid)[0:16]
+switch:123456789012                         reserved: a friend code, never sent yet
+```
+
+- The derivation is AlphaSwitch's (spec: its `docs/switch-identity.md`). This
+  server validates the shape -- lowercase hex, exactly 32 -- and cannot check
+  where the bytes came from, as with `wiiu:u-`.
+- **One user on one console.** `AccountUid` is per console, so the same
+  Nintendo account on two Switches is two identities, and two profiles on one
+  Switch are two more. Linking them to one account is the supported route.
+- The friend-code shape is accepted now so the port need not wait on a server
+  release if a title ever can read one. It has **no checksum** (none is
+  documented), and since `friend_code_next_issuable_time` shows a user can
+  have it reissued, it would be a label that changes under a player, never a
+  key.
+- Same bytes under `switch:` and `wiiu:`, or the same digits under `switch:`
+  and `3ds:`, are different players.
+
 ### What a Wii U identity actually is
 
 **Not a friend code.** Checked against wut on this machine rather than assumed,
@@ -166,7 +197,7 @@ supported route, which is exactly what accounts are for.
 
 ### `pc`: no key, a password every time
 
-The 3DS and the Wii U each have something to stake a key against: a friend
+The 3DS, the Wii U and the Switch each have something to stake a key against: a friend
 code, a principal ID, a device -- some number the console reports about
 itself, on the first day, before anyone has proved anything about it. A
 desktop build has nothing of the kind. There is no console-unique value to

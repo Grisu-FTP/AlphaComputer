@@ -135,6 +135,10 @@ fn main() {
     // this server.
     let cafe_hellos = [
         ("kAcHelloWiiU", "wiiu:0123456789"),
+        // AlphaSwitch: a hash of the local account, the same shape as above.
+        ("kAcHelloSwitch", "switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40"),
+        // Reserved for the day a title can read a friend code. Never sent yet.
+        ("kAcHelloSwitchFriendCode", "switch:123456789012"),
         (
             "kAcHelloWiiULocal",
             "wiiu:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40",

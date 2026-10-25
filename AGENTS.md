@@ -50,7 +50,7 @@ sent back out, deleted. Never decompress, parse or validate one here.
 ## Tests
 
 ```sh
-cargo test              # 184, all of them fast
+cargo test              # 197, all of them fast
 cargo clippy --all-targets
 ```
 
@@ -77,6 +77,10 @@ Name a test after the property it defends, not the function it calls —
   and **a slot may have no NNID**, so `wiiu:` takes a device-scoped `u-<32 hex>`
   shape as well as a principal ID. AlphaU picks the bytes behind `u-`; this
   server only validates the shape.
+- **AlphaSwitch itself.** What is here is the `switch:` namespace: `u-<32 hex>`,
+  a hash of the local account the port computes (libnx gives a title no friend
+  code), plus a reserved 12-digit friend-code shape with no checksum, and the
+  `kAcHelloSwitch` vectors. The console half does not exist.
 - The console-side `StillPlaying` ping and the "total hours played" the
   `PlaytimeAck` carries for a port's own home screen. The server sends the
   number; nothing reads it yet.

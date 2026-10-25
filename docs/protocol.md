@@ -46,17 +46,19 @@ shape**, because the consoles do not:
 3ds:000123456789                         a 12-digit friend code
 wiiu:0123456789                          a user slot's nn::act::PrincipalId
 wiiu:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40  a user slot with no NNID
+switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40  a Switch user: a hash of its local account
+switch:123456789012                      reserved: a Switch friend code, not sent yet
 pc:grisu                                 an account handle, lowercased
 ```
 
-A `wiiu:` id is **one user, not one console** — the Wii U has several user
-slots and a slot need not have an NNID to take a principal ID from. Both `wiiu:`
-shapes are accepted in one namespace and cannot collide, since one starts with a
-digit and the other with `u`. See
-[identity.md](identity.md#namespacing-why-cross-play-cannot-collide).
+A `switch:` id is **one user on one console**: libnx gives a title no friend
+code, so the port sends a hash of its local account (see
+[identity.md](identity.md)). The 12-digit form is reserved, accepted with or
+without `SW-`, and carries no check byte. Login is the same Ed25519 challenge as
+every console namespace -- no new message, so `wire::PROTOCOL` does not move.
 
 A server that does not recognise a namespace, or a shape, refuses the `Hello`
-with `AuthFail`, so AlphaU and 3DAlpha can share this port without either having
+with `AuthFail`, so AlphaU, AlphaSwitch and 3DAlpha can share this port without either having
 to know what the other sends.
 
 `reflexive` is the source address the server saw — the console's public address,

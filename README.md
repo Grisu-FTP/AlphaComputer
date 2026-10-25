@@ -5,7 +5,7 @@ to forward a port.
 
 It is built for the Minecraft ports in this account — today
 [3DAlpha](https://github.com/Grisu-FTP/3DAlpha), a Minecraft Alpha 1.1.2 client
-for the 3DS, with **AlphaU** on the Wii U next. Both log in here, both appear in
+for the 3DS, with **AlphaU** on the Wii U and **AlphaSwitch** on the Switch next. All log in here, all appear in
 one directory, and a player who links both plays under one name.
 
 **It does not simulate a world.** No chunk, block or entity is ever parsed here.
@@ -62,6 +62,11 @@ hours. A slot with no NNID has no principal ID to take — `IsNetworkAccountEx`
 reports that, and NNIDs cannot be created any more — so it gets a second,
 device-scoped shape instead: `wiiu:u-<32 hex>`. The two cannot collide, because
 `u` is not a digit.
+
+**A `switch:` id is one user on one console.** libnx gives a title no friend
+code, so AlphaSwitch sends `switch:u-<32 hex>`, a hash of the local account; the
+same Nintendo account on two Switches is two identities, joined by linking. A
+12-digit friend-code shape is reserved for the day a title can read one.
 
 Display names follow one rule: **the friend-list name until you link the console
 to an account, the account name afterwards, everywhere at once.**

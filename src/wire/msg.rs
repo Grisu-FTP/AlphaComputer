@@ -131,7 +131,7 @@ pub struct SessionInfo {
     pub join_code: String,
     pub host_name: String,
     pub world_name: String,
-    /// Which port -- `3ds`, `wiiu`. Cross-play is allowed, but a player should
+    /// Which port -- `3ds`, `wiiu`, `switch`. Cross-play is allowed, but a player should
     /// see what they are joining.
     pub game: String,
     pub players: u8,
