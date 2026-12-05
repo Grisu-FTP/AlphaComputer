@@ -67,6 +67,12 @@ device-scoped shape instead: `wiiu:u-<32 hex>`. The two cannot collide, because
 code, so AlphaSwitch sends `switch:u-<32 hex>`, a hash of the local account; the
 same Nintendo account on two Switches is two identities, joined by linking. A
 12-digit friend-code shape is reserved for the day a title can read one.
+AlphaSwitch² on the Switch 2 is the same namespace, and the login's **port**
+says which of the two builds -- and so which console -- it was.
+
+**Anything unlisted is `other`.** A console with no namespace logs in as
+`other:u-<32 hex>`, and a build the server has not been told about -- under any
+namespace -- is filed under the port `other`, so neither is locked out.
 
 Display names follow one rule: **the friend-list name until you link the console
 to an account, the account name afterwards, everywhere at once.**
@@ -132,9 +138,11 @@ console's previous ping from its own clock, capped at thirty. So sending the
 ping a thousand times in one instant is worth exactly what sending it once was,
 which is why there is no throttle on it — there is nothing to throttle for.
 
-The front page totals it, and breaks it down by platform. A profile shows
-**"Plays on"**: every console that player has ever played on, with the hours on
-each — including one they have since unlinked, which is marked as unlinked and
+The front page totals it, and breaks it down by console and **port** -- one
+namespace can have several builds (a Switch runs AlphaSwitch, a Switch 2
+AlphaSwitch²), and each is its own row. A profile lists its consoles, each of
+which opens to its hours on every port, and **"Plays on"**: every console that
+player has ever played on, with the hours on each — including one they have since unlinked, which is marked as unlinked and
 **keeps counting toward the total**. Taking an old console off your account is
 not un-playing its hours, and the total has to add up to the list above it.
 

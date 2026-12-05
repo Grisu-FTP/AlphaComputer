@@ -4,9 +4,10 @@
 //! three forms; a build-time templating dependency would be more machinery than
 //! the thing it renders. Everything interpolated goes through [`escape`].
 
-use crate::db::{PlayStats, PlayedOn, Totals};
+use crate::db::{ConsoleRow, PlayStats, PlayedOn, Totals};
 use crate::identity::account::{Account, DisplayName, Identity, MAX_DISPLAY_NAME_LEN};
 use crate::identity::platform_id::Platform;
+use crate::identity::port::Port;
 
 /// Escapes text for HTML element and attribute context.
 ///
@@ -54,6 +55,14 @@ form{margin:8px 0}
 label{display:block;color:var(--dim);font-size:13px;margin-bottom:4px}
 footer{color:var(--dim);font-size:13px;border-top:1px solid var(--line);padding:16px;margin-top:40px;text-align:center}
 code{background:#111;padding:2px 6px;border-radius:3px}
+td code{font-size:13px}
+.panel{overflow-x:auto}
+summary{cursor:pointer}
+tbody.console tr.ports{display:none}
+tbody.console:has(details[open]) tr.ports{display:table-row}
+tr.ports>td{padding:0 8px 10px 30px}
+table.ports{width:auto}
+table.ports td{border:0;padding:2px 8px;font-size:13px}
 @media(prefers-color-scheme:light){
   :root{--bg:#faf9f5;--panel:#fff;--ink:#22201c;--dim:#6b6862;--line:#e0ddd5;--accent:#4a7c3f}
   button{color:#fff}
@@ -89,7 +98,7 @@ fn hours(seconds: i64) -> String {
 
 pub fn home(
     totals: &Totals,
-    by_platform: &[(Platform, i64)],
+    by_port: &[(Platform, Port, i64)],
     sessions_open: usize,
     relays_open: usize,
 ) -> String {
@@ -128,28 +137,55 @@ one player.</p>"#,
         totals.worlds_hosted,
         totals.worlds_transferred,
         played = hours(totals.seconds_played),
-        per_platform = platform_hours(by_platform),
+        per_platform = port_hours(by_port),
     )
 }
 
-/// The per-platform breakdown under the front page's totals.
+/// The port a console is named by: the one it last logged in with, or its
+/// namespace's first when it has not logged in since ports were recorded. Each
+/// build runs on one console only, so this is what tells a Switch 2 from a
+/// Switch.
+fn port_of(platform: Platform, last_port: Option<Port>) -> Port {
+    last_port.unwrap_or(platform.default_port())
+}
+
+/// What a console's row opens to: its hours on each port it has logged in
+/// with.
+fn port_breakdown(ports: &[(Port, i64)]) -> String {
+    if ports.is_empty() {
+        return r#"<span class="tag">No hours on any port yet.</span>"#.into();
+    }
+    let mut out = String::from(r#"<table class="ports">"#);
+    for (port, seconds) in ports {
+        out.push_str(&format!(
+            r#"<tr><td class="tag">{}</td><td class="num">{} h</td></tr>"#,
+            escape(port.label()),
+            hours(*seconds),
+        ));
+    }
+    out.push_str("</table>");
+    out
+}
+
+/// The per-port breakdown under the front page's totals: one row per console
+/// and port, so the Switch namespace is two rows, AlphaSwitch and AlphaSwitch².
 ///
-/// **Only namespaces that have a console in them appear.** The Wii U row shows
-/// up the day the first AlphaU console logs in and not before, so the table is
-/// a record of what has happened rather than a list of ports that might exist.
-fn platform_hours(by_platform: &[(Platform, i64)]) -> String {
-    if by_platform.iter().all(|(_, seconds)| *seconds <= 0) {
+/// **Only ports that have logged in appear.** The AlphaSwitch² row shows up the
+/// day the first AlphaSwitch² console logs in and not before, so the table is a
+/// record of what has happened rather than a list of ports that might exist.
+fn port_hours(by_port: &[(Platform, Port, i64)]) -> String {
+    if by_port.iter().all(|(_, _, seconds)| *seconds <= 0) {
         return String::new();
     }
     let mut out = String::from(
-        r#"<h2>Hours by platform</h2><div class="panel"><table>
+        r#"<h2>Hours by port</h2><div class="panel"><table>
 <tr><th>Platform</th><th>Port</th><th class="num">Hours played</th></tr>"#,
     );
-    for (platform, seconds) in by_platform {
+    for (platform, port, seconds) in by_port {
         out.push_str(&format!(
             r#"<tr><td>{}</td><td class="tag">{}</td><td class="num">{}</td></tr>"#,
-            escape(platform.label()),
-            escape(platform.port_name()),
+            escape(port.console_label(*platform)),
+            escape(port.label()),
             hours(*seconds),
         ));
     }
@@ -244,7 +280,7 @@ would rather not.</p>"#,
 pub fn profile(
     name: &DisplayName,
     account: Option<&Account>,
-    consoles: &[(Identity, PlayStats)],
+    consoles: &[ConsoleRow],
     played_on: &[PlayedOn],
 ) -> String {
     let heading = escape(&name.label());
@@ -283,21 +319,31 @@ pub fn profile(
 <a href="/settings">Link one</a> to start playing under this name.</p></div>"#,
         );
     } else {
+        // **One `tbody` per console**, so opening its `details` can show the
+        // row under it (`tbody.console:has(details[open])` in the style): a
+        // full-width row of hours per port, with no script and no extra column
+        // to push the table out of its panel.
         out.push_str(r#"<div class="panel"><table>
-<tr><th>Platform</th><th>Identity</th><th>Friend-list name</th><th class="num">Hosted</th><th class="num">Joined</th></tr>"#);
-        for (identity, stats) in consoles {
+<thead><tr><th>Platform</th><th>Identity</th><th>Friend-list name</th><th class="num">Hosted</th><th class="num">Joined</th></tr></thead>"#);
+        for row in consoles {
+            let identity = &row.identity;
+            let platform = identity.platform_id.platform();
+            let port = port_of(platform, identity.last_port);
             out.push_str(&format!(
-                r#"<tr><td>{}</td><td><code>{}</code></td><td>{}</td>
-<td class="num">{}</td><td class="num">{}</td></tr>"#,
-                escape(identity.platform_id.platform().tag()),
+                r#"<tbody class="console"><tr><td><details><summary>{}</summary></details></td>
+<td><code>{}</code></td><td>{}</td>
+<td class="num">{}</td><td class="num">{}</td></tr>
+<tr class="ports"><td colspan="5">{}</td></tr></tbody>"#,
+                escape(port.console_tag(platform)),
                 escape(&identity.platform_id.pretty()),
                 identity
                     .platform_name
                     .as_deref()
                     .map(escape)
                     .unwrap_or_else(|| r#"<span class="tag">not reported</span>"#.into()),
-                stats.sessions_hosted,
-                stats.sessions_joined,
+                row.stats.sessions_hosted,
+                row.stats.sessions_joined,
+                port_breakdown(&row.ports),
             ));
         }
         out.push_str("</table></div>");
@@ -306,7 +352,8 @@ pub fn profile(
     out.push_str(&plays_on(played_on));
 
     // Totalled across every console, which is the number an account is for.
-    let total: PlayStats = consoles.iter().fold(PlayStats::default(), |mut acc, (_, s)| {
+    let total: PlayStats = consoles.iter().fold(PlayStats::default(), |mut acc, row| {
+        let s = &row.stats;
         acc.sessions_hosted += s.sessions_hosted;
         acc.sessions_joined += s.sessions_joined;
         acc.direct_links += s.direct_links;
@@ -355,23 +402,25 @@ this player has not been online on a console.</p></div>"#,
         );
     }
 
-    // In `Platform::ALL`'s order, so the summary reads the same every time.
-    let mut per_platform: Vec<(Platform, i64)> = Vec::new();
-    for platform in Platform::ALL {
-        let seconds: i64 = played_on
-            .iter()
-            .filter(|p| p.platform_id.platform() == platform)
-            .map(|p| p.seconds)
-            .sum();
-        if played_on.iter().any(|p| p.platform_id.platform() == platform) {
-            per_platform.push((platform, seconds));
+    // Per console rather than per namespace, so a Switch and a Switch 2 are
+    // two entries. In namespace order, then by name ("Nintendo Switch" before
+    // "Nintendo Switch 2"), so it reads the same whatever was played first.
+    let console_of = |p: &PlayedOn| {
+        let platform = p.platform_id.platform();
+        (platform, port_of(platform, p.port).console_label(platform))
+    };
+    let mut per_console: Vec<((Platform, &str), i64)> = Vec::new();
+    for entry in played_on {
+        let key = console_of(entry);
+        match per_console.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, seconds)) => *seconds += entry.seconds,
+            None => per_console.push((key, entry.seconds)),
         }
     }
-    let summary: Vec<String> = per_platform
+    per_console.sort_by_key(|(key, _)| *key);
+    let summary: Vec<String> = per_console
         .iter()
-        .map(|(platform, seconds)| {
-            format!("{} ({} h)", escape(platform.label()), hours(*seconds))
-        })
+        .map(|((_, label), seconds)| format!("{} ({} h)", escape(label), hours(*seconds)))
         .collect();
 
     let mut out = format!(
@@ -380,7 +429,7 @@ this player has not been online on a console.</p></div>"#,
         summary.join(" &middot; ")
     );
     for entry in played_on {
-        let platform = entry.platform_id.platform();
+        let (_, label) = console_of(entry);
         let note = if entry.still_linked {
             String::new()
         } else {
@@ -389,7 +438,7 @@ this player has not been online on a console.</p></div>"#,
         out.push_str(&format!(
             r#"<tr><td>{}</td><td><code>{}</code></td><td>{}</td>
 <td class="num">{}</td><td>{note}</td></tr>"#,
-            escape(platform.label()),
+            escape(label),
             escape(&entry.platform_id.pretty()),
             entry
                 .platform_name
@@ -466,7 +515,10 @@ pub fn settings(
         );
         out.push_str(&format!(
             "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{action}</td></tr>",
-            escape(identity.platform_id.platform().tag()),
+            escape(
+                port_of(identity.platform_id.platform(), identity.last_port)
+                    .console_tag(identity.platform_id.platform())
+            ),
             escape(&identity.platform_id.pretty()),
             identity
                 .platform_name
@@ -529,17 +581,20 @@ mod tests {
             platform_id: PlatformId::new(Platform::Ctr, &code).unwrap(),
             platform_name: Some("<img src=x onerror=alert(1)>".into()),
             account: None,
+            last_port: None,
         };
         let name = crate::identity::account::resolve_display_name(&identity, None);
         let played_on = vec![PlayedOn {
             platform_id: identity.platform_id.clone(),
             platform_name: identity.platform_name.clone(),
+            port: None,
             seconds: 3600,
             first_played: 0,
             last_played: 0,
             still_linked: false,
         }];
-        let html = profile(&name, None, &[(identity, PlayStats::default())], &played_on);
+        let row = ConsoleRow { identity, stats: PlayStats::default(), ports: Vec::new() };
+        let html = profile(&name, None, &[row], &played_on);
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(html.contains("&lt;img src=x"));
         // The "Plays on" list shows the same name again, so it gets its own
@@ -572,7 +627,7 @@ mod tests {
                 worlds_transferred: 5,
                 seconds_played: 9000,
             },
-            &[(Platform::Ctr, 5400), (Platform::Cafe, 3600)],
+            &[(Platform::Ctr, Port::ThreeDAlpha, 5400), (Platform::Cafe, Port::AlphaU, 3600)],
             2,
             1,
         );
@@ -583,18 +638,18 @@ mod tests {
         assert!(busy.contains(r#"Total hours played</th><td class="num">2.5<"#), "{busy}");
     }
 
-    /// The front page's breakdown is per namespace, and a namespace nobody has
-    /// played on is absent rather than a row of zeroes.
+    /// The front page's breakdown is per port, and a port nobody has played
+    /// on is absent rather than a row of zeroes.
     #[test]
-    fn the_home_page_breaks_hours_down_by_platform() {
+    fn the_home_page_breaks_hours_down_by_port() {
         let totals = Totals { seconds_played: 3600, ..Totals::default() };
-        let only_3ds = home(&totals, &[(Platform::Ctr, 3600)], 0, 0);
+        let only_3ds = home(&totals, &[(Platform::Ctr, Port::ThreeDAlpha, 3600)], 0, 0);
         assert!(only_3ds.contains("Nintendo 3DS"), "{only_3ds}");
         assert!(!only_3ds.contains("Wii U"), "no Wii U row before AlphaU: {only_3ds}");
 
         let both = home(
             &Totals { seconds_played: 7200, ..Totals::default() },
-            &[(Platform::Ctr, 3600), (Platform::Cafe, 3600)],
+            &[(Platform::Ctr, Port::ThreeDAlpha, 3600), (Platform::Cafe, Port::AlphaU, 3600)],
             0,
             0,
         );
@@ -602,7 +657,31 @@ mod tests {
         assert!(both.contains("AlphaU"), "{both}");
 
         // Nothing played anywhere: no table at all rather than an empty one.
-        assert!(!home(&Totals::default(), &[(Platform::Ctr, 0)], 0, 0).contains("Hours by platform"));
+        assert!(!home(&Totals::default(), &[(Platform::Ctr, Port::ThreeDAlpha, 0)], 0, 0)
+            .contains("Hours by port"));
+    }
+
+    /// One namespace, two ports, two consoles: the AlphaSwitch² row is a
+    /// Switch 2, and an unlisted build on a Switch is still a Switch.
+    #[test]
+    fn the_switch_and_the_switch_2_are_two_rows() {
+        let html = home(
+            &Totals { seconds_played: 5400, ..Totals::default() },
+            &[
+                (Platform::Nx, Port::AlphaSwitch, 3600),
+                (Platform::Nx, Port::AlphaSwitch2, 1800),
+                (Platform::Nx, Port::Other, 0),
+            ],
+            0,
+            0,
+        );
+        assert!(html.contains(
+            r#"<tr><td>Nintendo Switch</td><td class="tag">AlphaSwitch</td><td class="num">1.0<"#
+        ), "{html}");
+        assert!(html.contains(
+            r#"<tr><td>Nintendo Switch 2</td><td class="tag">AlphaSwitch²</td><td class="num">0.5<"#
+        ), "{html}");
+        assert!(html.contains(r#"<tr><td>Nintendo Switch</td><td class="tag">Other</td>"#), "{html}");
     }
 
     /// The list the player asked for: every console they have ever played on,
@@ -620,6 +699,7 @@ mod tests {
             PlayedOn {
                 platform_id: ctr,
                 platform_name: Some("Grisu".into()),
+                port: Some(Port::ThreeDAlpha),
                 seconds: 7200,
                 first_played: 1,
                 last_played: 2,
@@ -628,6 +708,7 @@ mod tests {
             PlayedOn {
                 platform_id: wiiu,
                 platform_name: Some("Grisu".into()),
+                port: None,
                 seconds: 1800,
                 first_played: 1,
                 last_played: 2,
@@ -639,5 +720,66 @@ mod tests {
         assert!(html.contains("Nintendo 3DS (2.0 h)"), "{html}");
         assert!(html.contains("Wii U (0.5 h)"), "{html}");
         assert_eq!(html.matches("unlinked").count(), 1, "only the Wii U: {html}");
+    }
+
+    /// A Switch and a Switch 2 on one account are two consoles in the list and
+    /// two entries in the summary, told apart by the build each logged in with.
+    /// One that has not logged in since ports were recorded is a Switch.
+    #[test]
+    fn plays_on_tells_a_switch_2_from_a_switch() {
+        use crate::identity::platform_id::{wii_u_user_id, PlatformId};
+        let switch = |tag: u8| PlatformId::new(Platform::Nx, &wii_u_user_id(&[tag; 16])).unwrap();
+        let entry = |id, port, seconds| PlayedOn {
+            platform_id: id,
+            platform_name: Some("Grisu".into()),
+            port,
+            seconds,
+            first_played: 1,
+            last_played: 2,
+            still_linked: true,
+        };
+        // The Switch 2 first, so the summary's order is not the list's.
+        let html = plays_on(&[
+            entry(switch(2), Some(Port::AlphaSwitch2), 1800),
+            entry(switch(1), Some(Port::AlphaSwitch), 3600),
+            entry(switch(3), None, 3600),
+        ]);
+        assert!(
+            html.contains("Nintendo Switch (2.0 h) &middot; Nintendo Switch 2 (0.5 h)"),
+            "{html}"
+        );
+        assert_eq!(html.matches("<tr><td>Nintendo Switch 2</td>").count(), 1, "{html}");
+        assert_eq!(html.matches("<tr><td>Nintendo Switch</td>").count(), 2, "{html}");
+    }
+
+    /// The console list names a Switch 2 as one, has no port column, and opens
+    /// each console to its hours per port -- a full-width row of its own, so
+    /// the table keeps the width it had before ports.
+    #[test]
+    fn a_console_opens_to_its_hours_on_each_port() {
+        use crate::identity::platform_id::{wii_u_user_id, PlatformId};
+        let identity = Identity {
+            platform_id: PlatformId::new(Platform::Nx, &wii_u_user_id(&[7; 16])).unwrap(),
+            platform_name: Some("Grisu".into()),
+            account: None,
+            last_port: Some(Port::AlphaSwitch2),
+        };
+        let name = crate::identity::account::resolve_display_name(&identity, None);
+        let row = ConsoleRow {
+            identity,
+            stats: PlayStats::default(),
+            ports: vec![(Port::AlphaSwitch2, 5400), (Port::Other, 360)],
+        };
+        let html = profile(&name, None, &[row], &[]);
+        assert!(!html.contains("Last port"), "{html}");
+        assert!(html.contains("<details><summary>switch 2</summary></details>"), "{html}");
+        let (_, ports) = html.split_once(r#"<tr class="ports"><td colspan="5">"#).unwrap();
+        assert!(ports.contains(r#"<td class="tag">AlphaSwitch²</td><td class="num">1.5 h<"#), "{ports}");
+        assert!(ports.contains(r#"<td class="tag">Other</td><td class="num">0.1 h<"#), "{ports}");
+        // Hidden until the console is opened; the style is what shows it.
+        assert!(STYLE.contains("tbody.console:has(details[open]) tr.ports{display:table-row}"));
+
+        // A console with nothing played says so rather than opening to nothing.
+        assert!(port_breakdown(&[]).contains("No hours"));
     }
 }

@@ -32,8 +32,27 @@ pub use msg::{ClientMsg, ServerMsg, MsgId};
 /// desktop identity has no Ed25519 key to stake, so it signs in with its
 /// account's username and password instead, straight through and with no
 /// link code. `AuthOk.key_fingerprint` became optional at the same time,
-/// since that login has none to show.
-pub const PROTOCOL: u16 = 5;
+/// since that login has none to show. 6 added the port to `Hello` and
+/// `HelloPassword` (see `identity::port`): one namespace has more than one
+/// build now -- AlphaSwitch and AlphaSwitch² both send `switch:` -- and the
+/// identity cannot say which.
+pub const PROTOCOL: u16 = 6;
+
+/// **The oldest protocol this server still reads.** Protocol 6 changed only
+/// the two `Hello`s, and only by appending a field, so a protocol-5 console is
+/// read exactly as it was and filed under its console's default port.
+/// Nothing is misread: the version is the first field of both `Hello`s and
+/// picks their layout before anything after it is interpreted, and every
+/// other message is byte-for-byte the same in both. A server older than 6
+/// still refuses a protocol-6 console at `Hello`, which is the rule.
+///
+/// Raise it together with `PROTOCOL` the next time any message *other* than
+/// the `Hello`s changes shape; a decoder that needs a login's version to read
+/// a later message is a decoder this one is not.
+pub const OLDEST_PROTOCOL: u16 = 5;
+
+/// The first protocol whose `Hello`s carry a port.
+pub const PORT_SINCE: u16 = 6;
 
 /// Every datagram starts with this, so a stray packet on the port is dropped
 /// without being parsed. Four bytes: "ACMP".

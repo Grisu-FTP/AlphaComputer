@@ -15,6 +15,7 @@ use crate::identity::account::{Account, AccountError, AccountId, Handle, Identit
 use crate::identity::auth::PublicKey;
 use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
+use crate::identity::port::Port;
 
 /// One schema version. **Never edit a migration that has shipped** -- add
 /// another. `user_version` in the database file says which of these have run.
@@ -46,10 +47,18 @@ const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: include_str!("../migrations/0005_pc_password_login.sql"),
     },
+    Migration {
+        version: 6,
+        sql: include_str!("../migrations/0006_ports.sql"),
+    },
+    Migration {
+        version: 7,
+        sql: include_str!("../migrations/0007_identity_port_playtime.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// Applies whatever is missing.
 ///
@@ -236,16 +245,60 @@ impl Db {
         })
     }
 
+    /// **Replaces the key of an identity, whoever holds it now.** This is how
+    /// a console that lost its key (a reinstalled system, a wiped SD card) gets
+    /// its identity back. The caller has already checked that the *new* key
+    /// signed this login's nonce, and that is the only requirement: there is
+    /// deliberately no ownership proof, because a stricter rule lets someone
+    /// squat a pile of consoles that their owners then cannot recover. The
+    /// cost is that a troll can be taken from as easily as they took; the
+    /// worst case is a tug of war over a label that holds nothing but hours.
+    ///
+    /// **The account link is cut in the same `UPDATE`.** A new key proves
+    /// nothing about the account behind the old one, so whoever takes an
+    /// identity gets the bare console and never the account's name or session.
+    /// The account keeps the hours it already counted (`account_console` has
+    /// no foreign key to `identity`).
+    ///
+    /// `public_key IS NOT NULL` keeps a `pc` row (no key, ever) out of reach.
+    /// Returns whether a row changed. Browser sessions signed in *by this
+    /// console* are deleted with it; the playtime and stats stay.
+        pub fn rebind_key(&self, id: &PlatformId, key: &PublicKey) -> Result<bool> {
+        self.with(|conn| {
+            let changed = conn.execute(
+                "UPDATE identity SET public_key = ?3, account_id = NULL
+                 WHERE platform = ?1 AND platform_id = ?2 AND public_key IS NOT NULL",
+                params![id.platform().tag(), id.id(), key.as_bytes().as_slice()],
+            )?;
+            if changed == 1 {
+                conn.execute(
+                    "DELETE FROM web_session
+                     WHERE account_id IS NULL AND platform = ?1 AND platform_id = ?2",
+                    params![id.platform().tag(), id.id()],
+                )?;
+                conn.execute(
+                    "DELETE FROM link_code WHERE platform = ?1 AND platform_id = ?2",
+                    params![id.platform().tag(), id.id()],
+                )?;
+            }
+            Ok(changed == 1)
+        })
+    }
+
     /// Writes a first claim, or refreshes an existing identity's name and
     /// `last_seen`. The caller must have verified the signature first --
     /// **this function does not check anything**, it records a decision already
     /// made in [`crate::identity::auth`].
+    ///
+    /// `port` is the build this login came from; it becomes `last_port` and
+    /// gives its row on the front page a place to land.
     pub fn record_login(
         &self,
         id: &PlatformId,
         key: &PublicKey,
         platform_name: Option<&str>,
         first_claim: bool,
+        port: Port,
     ) -> Result<LoginResult> {
         let now = now_unix();
         self.with(|conn| {
@@ -257,10 +310,18 @@ impl Db {
                 // silently rebinding.
                 conn.execute(
                     "INSERT INTO identity
-                       (platform, platform_id, public_key, platform_name, claimed_at, last_seen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                       (platform, platform_id, public_key, platform_name, claimed_at, last_seen,
+                        last_port)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
                      ON CONFLICT(platform, platform_id) DO NOTHING",
-                    params![id.platform().tag(), id.id(), key.as_bytes().as_slice(), platform_name, now],
+                    params![
+                        id.platform().tag(),
+                        id.id(),
+                        key.as_bytes().as_slice(),
+                        platform_name,
+                        now,
+                        port.tag()
+                    ],
                 )?;
                 conn.execute(
                     "INSERT INTO play_stats (platform, platform_id) VALUES (?1, ?2)
@@ -269,11 +330,13 @@ impl Db {
                 )?;
             } else {
                 conn.execute(
-                    "UPDATE identity SET last_seen = ?3, platform_name = COALESCE(?4, platform_name)
+                    "UPDATE identity SET last_seen = ?3, platform_name = COALESCE(?4, platform_name),
+                       last_port = ?5
                      WHERE platform = ?1 AND platform_id = ?2",
-                    params![id.platform().tag(), id.id(), now, platform_name],
+                    params![id.platform().tag(), id.id(), now, platform_name, port.tag()],
                 )?;
             }
+            touch_port(conn, id, port)?;
             let identity = read_identity(conn, id)?
                 .context("the identity vanished between the write and the read")?;
             let account = match identity.account {
@@ -292,7 +355,12 @@ impl Db {
     /// staking a key of its own. `account_id` is always set to the account
     /// that just signed in; a `pc:` row can never point at any other one, so
     /// there is no separate link step the way a console has.
-    pub fn record_password_login(&self, id: &PlatformId, account: AccountId) -> Result<LoginResult> {
+    pub fn record_password_login(
+        &self,
+        id: &PlatformId,
+        account: AccountId,
+        port: Port,
+    ) -> Result<LoginResult> {
         let now = now_unix();
         self.with(|conn| {
             let existed: bool = conn.query_row(
@@ -302,16 +370,17 @@ impl Db {
             )?;
             if existed {
                 conn.execute(
-                    "UPDATE identity SET last_seen = ?3, account_id = ?4
+                    "UPDATE identity SET last_seen = ?3, account_id = ?4, last_port = ?5
                      WHERE platform = ?1 AND platform_id = ?2",
-                    params![id.platform().tag(), id.id(), now, account.0],
+                    params![id.platform().tag(), id.id(), now, account.0, port.tag()],
                 )?;
             } else {
                 conn.execute(
                     "INSERT INTO identity
-                       (platform, platform_id, public_key, platform_name, account_id, claimed_at, last_seen)
-                     VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?4)",
-                    params![id.platform().tag(), id.id(), account.0, now],
+                       (platform, platform_id, public_key, platform_name, account_id, claimed_at, last_seen,
+                        last_port)
+                     VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?4, ?5)",
+                    params![id.platform().tag(), id.id(), account.0, now, port.tag()],
                 )?;
                 conn.execute(
                     "INSERT INTO play_stats (platform, platform_id) VALUES (?1, ?2)
@@ -319,6 +388,7 @@ impl Db {
                     params![id.platform().tag(), id.id()],
                 )?;
             }
+            touch_port(conn, id, port)?;
             let identity = read_identity(conn, id)?
                 .context("the identity vanished between the write and the read")?;
             let account = read_account(conn, account)?;
@@ -526,7 +596,7 @@ impl Db {
     pub fn identities_for(&self, account: AccountId) -> Result<Vec<Identity>> {
         self.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT platform, platform_id, platform_name, account_id
+                "SELECT platform, platform_id, platform_name, account_id, last_port
                  FROM identity WHERE account_id = ?1 ORDER BY claimed_at",
             )?;
             let rows = stmt.query_map(params![account.0], map_identity)?;
@@ -570,7 +640,9 @@ impl Db {
     /// clock.** Nothing here comes from a console's report -- see
     /// `Rendezvous::on_still_playing`, which is the only place that decides how
     /// many seconds a "still playing" ping is worth.
-    pub fn add_playtime(&self, id: &PlatformId, seconds: i64) -> Result<()> {
+    ///
+    /// `port` is the login's: the build the seconds were played on.
+    pub fn add_playtime(&self, id: &PlatformId, port: Port, seconds: i64) -> Result<()> {
         if seconds <= 0 {
             return Ok(());
         }
@@ -587,6 +659,13 @@ impl Db {
                  ON CONFLICT(platform, platform_id) DO UPDATE SET
                    seconds_online = seconds_online + excluded.seconds_online",
                 params![id.platform().tag(), id.id(), seconds],
+            )?;
+            tx.execute(
+                "INSERT INTO identity_port_playtime (platform, platform_id, port, seconds)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(platform, platform_id, port) DO UPDATE SET
+                   seconds = seconds + excluded.seconds",
+                params![id.platform().tag(), id.id(), port.tag(), seconds],
             )?;
             let account: Option<Option<i64>> = tx
                 .query_row(
@@ -649,7 +728,7 @@ impl Db {
         self.with(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT c.platform, c.platform_id, i.platform_name, c.seconds,
-                        c.first_played, c.last_played, i.account_id
+                        c.first_played, c.last_played, i.account_id, i.last_port
                  FROM account_console c
                  LEFT JOIN identity i
                    ON i.platform = c.platform AND i.platform_id = c.platform_id
@@ -668,11 +747,12 @@ impl Db {
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
                     linked == Some(account.0),
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (platform, id, name, seconds, first, last, still_linked) = row?;
+                let (platform, id, name, seconds, first, last, still_linked, port) = row?;
                 // A namespace this build does not know is skipped rather than
                 // failing the page -- a row written by a newer build is data,
                 // not a reason to refuse to render a profile.
@@ -685,6 +765,7 @@ impl Db {
                 out.push(PlayedOn {
                     platform_id,
                     platform_name: name,
+                    port: port.as_deref().and_then(Port::from_tag),
                     seconds,
                     first_played: first,
                     last_played: last,
@@ -717,6 +798,61 @@ impl Db {
             // `Platform::ALL`'s order, so the table reads the same every time
             // rather than in whatever order SQLite grouped.
             out.sort_by_key(|(platform, _)| *platform);
+            Ok(out)
+        })
+    }
+
+    /// Server-wide seconds per namespace and port, for the front page: the
+    /// sum of every console's [`Db::playtime_by_port_for`], so the two cannot
+    /// disagree. A row appears the first time a port logs in on a namespace,
+    /// so `other` on a Switch shows up the day an unlisted Switch build does
+    /// and not before.
+    pub fn playtime_by_port(&self) -> Result<Vec<(Platform, Port, i64)>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT platform, port, SUM(seconds) FROM identity_port_playtime
+                 GROUP BY platform, port",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (platform, port, seconds) = row?;
+                // A tag this build does not know is skipped, as
+                // `playtime_by_platform` skips one: it is data a newer build
+                // wrote, not a reason to fail the page.
+                if let (Some(platform), Some(port)) =
+                    (Platform::from_tag(&platform), Port::from_tag(&port))
+                {
+                    out.push((platform, port, seconds));
+                }
+            }
+            out.sort_by_key(|(platform, port, _)| (*platform, *port));
+            Ok(out)
+        })
+    }
+
+    /// One console's seconds on each port it has logged in with, in
+    /// [`Port::ALL`]'s order. In practice one port -- each build runs on one
+    /// console -- plus `other` for anything unlisted.
+    pub fn playtime_by_port_for(&self, id: &PlatformId) -> Result<Vec<(Port, i64)>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT port, seconds FROM identity_port_playtime
+                 WHERE platform = ?1 AND platform_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![id.platform().tag(), id.id()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (port, seconds) = row?;
+                if let Some(port) = Port::from_tag(&port) {
+                    out.push((port, seconds));
+                }
+            }
+            out.sort_by_key(|(port, _)| *port);
             Ok(out)
         })
     }
@@ -835,6 +971,15 @@ pub struct Totals {
     pub seconds_played: i64,
 }
 
+/// One console as the profile's console list shows it: who it is, its
+/// counters, and its hours on each port, which the list opens to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleRow {
+    pub identity: Identity,
+    pub stats: PlayStats,
+    pub ports: Vec<(Port, i64)>,
+}
+
 /// One console an account has played on, as the profile's "Plays on" list
 /// shows it. A row outlives the link, so `still_linked` is part of the answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -842,6 +987,9 @@ pub struct PlayedOn {
     pub platform_id: PlatformId,
     /// The friend-list name, when the console's `identity` row still exists.
     pub platform_name: Option<String>,
+    /// The port it last logged in with, when the `identity` row still exists
+    /// and has logged in since ports were recorded. What names a Switch 2.
+    pub port: Option<Port>,
     pub seconds: i64,
     pub first_played: i64,
     pub last_played: i64,
@@ -927,6 +1075,18 @@ fn map_account(row: &rusqlite::Row) -> rusqlite::Result<Account> {
     })
 }
 
+/// Gives a console's port its row, at zero, so the front page and the
+/// console's profile show the port from its first login. A login is what makes
+/// a port real; its seconds come later, from playtime.
+fn touch_port(conn: &Connection, id: &PlatformId, port: Port) -> Result<()> {
+    conn.execute(
+        "INSERT INTO identity_port_playtime (platform, platform_id, port) VALUES (?1, ?2, ?3)
+         ON CONFLICT DO NOTHING",
+        params![id.platform().tag(), id.id(), port.tag()],
+    )?;
+    Ok(())
+}
+
 type MappedIdentity = rusqlite::Result<Result<Option<Identity>>>;
 
 fn map_identity(row: &rusqlite::Row) -> MappedIdentity {
@@ -934,6 +1094,7 @@ fn map_identity(row: &rusqlite::Row) -> MappedIdentity {
     let id: String = row.get(1)?;
     let name: Option<String> = row.get(2)?;
     let account: Option<i64> = row.get(3)?;
+    let last_port: Option<String> = row.get(4)?;
     Ok((|| {
         let Some(platform) = Platform::from_tag(&platform) else {
             return Ok(None);
@@ -942,6 +1103,8 @@ fn map_identity(row: &rusqlite::Row) -> MappedIdentity {
             platform_id: PlatformId::new(platform, &id)?,
             platform_name: name,
             account: account.map(AccountId),
+            // A tag this build does not know reads as none, not as an error.
+            last_port: last_port.as_deref().and_then(Port::from_tag),
         }))
     })())
 }
@@ -949,7 +1112,7 @@ fn map_identity(row: &rusqlite::Row) -> MappedIdentity {
 fn read_identity(conn: &Connection, id: &PlatformId) -> Result<Option<Identity>> {
     let row: Option<MappedIdentity> = conn
         .query_row(
-            "SELECT platform, platform_id, platform_name, account_id
+            "SELECT platform, platform_id, platform_name, account_id, last_port
              FROM identity WHERE platform = ?1 AND platform_id = ?2",
             params![id.platform().tag(), id.id()],
             |row| Ok(map_identity(row)),
@@ -975,6 +1138,114 @@ fn read_account(conn: &Connection, id: AccountId) -> Result<Option<Account>> {
 mod tests {
     use super::*;
     use crate::identity::platform_id::{friend_code_for, principal_id_string};
+
+    /// **The upgrade from the database migration 6 left behind.** A Switch 2
+    /// that has logged in since then has its earlier hours -- which migration 6
+    /// could only file under AlphaSwitch -- moved to AlphaSwitch², because each
+    /// build runs on one console. The front page and its profile then agree.
+    #[test]
+    fn a_switch_2s_hours_from_before_ports_move_to_its_own_port() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version <= 6) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 6").unwrap();
+        let s1 = format!("u-{}", "11".repeat(16));
+        let s2 = format!("u-{}", "22".repeat(16));
+        let fresh = format!("u-{}", "33".repeat(16));
+        // `fresh` has not logged in since migration 6, so it has no port.
+        for (id, port, seconds) in [
+            (&s1, Some("alphaswitch"), 600),
+            (&s2, Some("alphaswitch2"), 900),
+            (&fresh, None, 300),
+        ] {
+            conn.execute(
+                "INSERT INTO identity (platform, platform_id, public_key, claimed_at, last_seen,
+                                       last_port)
+                 VALUES ('switch', ?1, x'00', 0, 0, ?2)",
+                params![id, port],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO play_stats (platform, platform_id, seconds_online)
+                 VALUES ('switch', ?1, ?2)",
+                params![id, seconds],
+            )
+            .unwrap();
+        }
+        // What migration 6 had: every one of those hours on AlphaSwitch.
+        conn.execute(
+            "INSERT INTO port_playtime (platform, port, seconds) VALUES ('switch', 'alphaswitch', 1800)",
+            [],
+        )
+        .unwrap();
+
+        let db = Db::from_connection(conn).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            db.playtime_by_port().unwrap(),
+            vec![(Platform::Nx, Port::AlphaSwitch, 900), (Platform::Nx, Port::AlphaSwitch2, 900)]
+        );
+        let s2 = PlatformId::new(Platform::Nx, &s2).unwrap();
+        assert_eq!(db.playtime_by_port_for(&s2).unwrap(), vec![(Port::AlphaSwitch2, 900)]);
+        assert!(
+            !db.with(|conn| table_exists(conn, "port_playtime")).unwrap(),
+            "the per-port-only table is gone"
+        );
+    }
+
+    /// **Hours played before ports were recorded are not lost from the front
+    /// page.** Each console had one port until protocol 6, so migration 6 files
+    /// every existing second under it.
+    #[test]
+    fn hours_from_before_ports_land_on_each_consoles_only_port() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version <= 5) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 5").unwrap();
+        let ctr_a = format!("{:012}", friend_code_for(0x1111_1111));
+        let ctr_b = format!("{:012}", friend_code_for(0x2222_2222));
+        let nx = format!("u-{}", "ab".repeat(16));
+        for (platform, id, seconds) in
+            [("3ds", &ctr_a, 300), ("3ds", &ctr_b, 100), ("switch", &nx, 600)]
+        {
+            conn.execute(
+                "INSERT INTO identity (platform, platform_id, public_key, claimed_at, last_seen)
+                 VALUES (?1, ?2, x'00', 0, 0)",
+                params![platform, id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO play_stats (platform, platform_id, seconds_online) VALUES (?1, ?2, ?3)",
+                params![platform, id, seconds],
+            )
+            .unwrap();
+        }
+
+        let db = Db::from_connection(conn).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            db.playtime_by_port().unwrap(),
+            vec![(Platform::Ctr, Port::ThreeDAlpha, 400), (Platform::Nx, Port::AlphaSwitch, 600)]
+        );
+        // Nobody has logged in since, so no row claims to know its port.
+        let nx = PlatformId::new(Platform::Nx, &nx).unwrap();
+        assert_eq!(db.identity(&nx).unwrap().unwrap().last_port, None);
+
+        // The next login says, and its seconds go where it played them.
+        db.record_login(&nx, &key(1), None, false, Port::AlphaSwitch2).unwrap();
+        db.add_playtime(&nx, Port::AlphaSwitch2, 60).unwrap();
+        assert_eq!(db.identity(&nx).unwrap().unwrap().last_port, Some(Port::AlphaSwitch2));
+        assert_eq!(
+            db.playtime_by_port().unwrap(),
+            vec![
+                (Platform::Ctr, Port::ThreeDAlpha, 400),
+                (Platform::Nx, Port::AlphaSwitch, 600),
+                (Platform::Nx, Port::AlphaSwitch2, 60),
+            ]
+        );
+    }
 
     fn id(principal: u32) -> PlatformId {
         let code = format!("{:012}", friend_code_for(principal));
@@ -1002,7 +1273,7 @@ mod tests {
         let who = id(0x1111_1111);
         assert_eq!(db.bound_key(&who).unwrap(), None);
 
-        let result = db.record_login(&who, &key(1), Some("Grisu"), true).unwrap();
+        let result = db.record_login(&who, &key(1), Some("Grisu"), true, who.platform().default_port()).unwrap();
         assert!(result.first_claim);
         assert!(result.account.is_none());
         assert_eq!(db.bound_key(&who).unwrap(), Some(key(1)));
@@ -1018,8 +1289,8 @@ mod tests {
     fn a_racing_second_claim_does_not_rebind() {
         let db = Db::in_memory().unwrap();
         let who = id(0x1111_1111);
-        db.record_login(&who, &key(1), None, true).unwrap();
-        db.record_login(&who, &key(2), None, true).unwrap();
+        db.record_login(&who, &key(1), None, true, who.platform().default_port()).unwrap();
+        db.record_login(&who, &key(2), None, true, who.platform().default_port()).unwrap();
         assert_eq!(db.bound_key(&who).unwrap(), Some(key(1)));
     }
 
@@ -1027,15 +1298,15 @@ mod tests {
     fn a_later_login_refreshes_the_name_but_keeps_the_key() {
         let db = Db::in_memory().unwrap();
         let who = id(0x1111_1111);
-        db.record_login(&who, &key(1), Some("Old"), true).unwrap();
-        db.record_login(&who, &key(1), Some("New"), false).unwrap();
+        db.record_login(&who, &key(1), Some("Old"), true, who.platform().default_port()).unwrap();
+        db.record_login(&who, &key(1), Some("New"), false, who.platform().default_port()).unwrap();
         assert_eq!(db.bound_key(&who).unwrap(), Some(key(1)));
         assert_eq!(
             db.identity(&who).unwrap().unwrap().platform_name.as_deref(),
             Some("New")
         );
         // A console that cannot report a name must not erase the stored one.
-        db.record_login(&who, &key(1), None, false).unwrap();
+        db.record_login(&who, &key(1), None, false, who.platform().default_port()).unwrap();
         assert_eq!(
             db.identity(&who).unwrap().unwrap().platform_name.as_deref(),
             Some("New")
@@ -1048,8 +1319,8 @@ mod tests {
         let ctr = id(0x1111_1111);
         let other =
             PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
-        db.record_login(&ctr, &key(1), Some("Grisu"), true).unwrap();
-        db.record_login(&other, &key(2), Some("G"), true).unwrap();
+        db.record_login(&ctr, &key(1), Some("Grisu"), true, ctr.platform().default_port()).unwrap();
+        db.record_login(&other, &key(2), Some("G"), true, other.platform().default_port()).unwrap();
 
         let account = account_with(&db, "Grisu", "Grisu the Builder", &ctr);
         db.link_identity(&other, account.id).unwrap();
@@ -1058,7 +1329,7 @@ mod tests {
         assert_eq!(linked.len(), 2);
 
         // And a login now reports the account's name, not the console's.
-        let login = db.record_login(&ctr, &key(1), Some("Grisu"), false).unwrap();
+        let login = db.record_login(&ctr, &key(1), Some("Grisu"), false, ctr.platform().default_port()).unwrap();
         assert_eq!(login.account.unwrap().display_name, "Grisu the Builder");
     }
 
@@ -1067,8 +1338,8 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let a = id(0x1111_1111);
         let b = id(0x2222_2222);
-        db.record_login(&a, &key(1), None, true).unwrap();
-        db.record_login(&b, &key(2), None, true).unwrap();
+        db.record_login(&a, &key(1), None, true, a.platform().default_port()).unwrap();
+        db.record_login(&b, &key(2), None, true, b.platform().default_port()).unwrap();
         account_with(&db, "Grisu", "A", &a);
         let clash = db.register_account(
             &Handle::new("GRISU").unwrap(), "B", "$argon2id$placeholder", None);
@@ -1081,8 +1352,8 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let a = id(0x1111_1111);
         let b = id(0x2222_2222);
-        db.record_login(&a, &key(1), None, true).unwrap();
-        db.record_login(&b, &key(2), None, true).unwrap();
+        db.record_login(&a, &key(1), None, true, a.platform().default_port()).unwrap();
+        db.record_login(&b, &key(2), None, true, b.platform().default_port()).unwrap();
         let first = account_with(&db, "First", "A", &a);
         let second = account_with(&db, "Second", "B", &b);
 
@@ -1106,8 +1377,8 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let a = id(0x1111_1111);
         let b = id(0x2222_2222);
-        db.record_login(&a, &key(1), None, true).unwrap();
-        db.record_login(&b, &key(2), None, true).unwrap();
+        db.record_login(&a, &key(1), None, true, a.platform().default_port()).unwrap();
+        db.record_login(&b, &key(2), None, true, b.platform().default_port()).unwrap();
         let account = account_with(&db, "Grisu", "A", &a);
 
         db.unlink_identity(&a, account.id).unwrap();
@@ -1121,7 +1392,7 @@ mod tests {
     fn stats_accumulate_and_total() {
         let db = Db::in_memory().unwrap();
         let who = id(0x1111_1111);
-        db.record_login(&who, &key(1), None, true).unwrap();
+        db.record_login(&who, &key(1), None, true, who.platform().default_port()).unwrap();
         db.bump_stat(&who, StatColumn::SessionsHosted, 1).unwrap();
         db.bump_stat(&who, StatColumn::DirectLinks, 3).unwrap();
         db.bump_stat(&who, StatColumn::RelayedLinks, 1).unwrap();
@@ -1146,16 +1417,16 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let ctr = id(0x1111_1111);
         let wiiu = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
-        db.record_login(&ctr, &key(1), Some("Grisu"), true).unwrap();
-        db.record_login(&wiiu, &key(2), Some("Grisu"), true).unwrap();
+        db.record_login(&ctr, &key(1), Some("Grisu"), true, ctr.platform().default_port()).unwrap();
+        db.record_login(&wiiu, &key(2), Some("Grisu"), true, wiiu.platform().default_port()).unwrap();
 
         // Before any account, a console's total is its own.
-        db.add_playtime(&ctr, 600).unwrap();
+        db.add_playtime(&ctr, ctr.platform().default_port(), 600).unwrap();
         assert_eq!(db.playtime_for(&ctr).unwrap(), 600);
 
         let account = account_with(&db, "Grisu", "Grisu the Builder", &ctr);
         db.link_identity(&wiiu, account.id).unwrap();
-        db.add_playtime(&wiiu, 1800).unwrap();
+        db.add_playtime(&wiiu, wiiu.platform().default_port(), 1800).unwrap();
 
         assert_eq!(db.stats_for(&ctr).unwrap().seconds_online, 600);
         assert_eq!(db.stats_for(&wiiu).unwrap().seconds_online, 1800);
@@ -1171,8 +1442,8 @@ mod tests {
         );
 
         // Nothing is credited for nothing.
-        db.add_playtime(&ctr, 0).unwrap();
-        db.add_playtime(&ctr, -5).unwrap();
+        db.add_playtime(&ctr, ctr.platform().default_port(), 0).unwrap();
+        db.add_playtime(&ctr, ctr.platform().default_port(), -5).unwrap();
         assert_eq!(db.stats_for(&ctr).unwrap().seconds_online, 600);
     }
 
@@ -1183,7 +1454,7 @@ mod tests {
     fn playtime_creates_the_counter_row_it_needs() {
         let db = Db::in_memory().unwrap();
         let who = id(0x1111_1111);
-        db.record_login(&who, &key(1), None, true).unwrap();
+        db.record_login(&who, &key(1), None, true, who.platform().default_port()).unwrap();
         db.raw(|conn| {
             conn.execute(
                 "DELETE FROM play_stats WHERE platform = ?1 AND platform_id = ?2",
@@ -1193,7 +1464,7 @@ mod tests {
         })
         .unwrap();
 
-        db.add_playtime(&who, 90).unwrap();
+        db.add_playtime(&who, who.platform().default_port(), 90).unwrap();
         assert_eq!(db.stats_for(&who).unwrap().seconds_online, 90);
     }
 
@@ -1205,8 +1476,8 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let ctr = id(0x1111_1111);
         let wiiu = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
-        db.record_login(&ctr, &key(1), Some("Grisu"), true).unwrap();
-        db.record_login(&wiiu, &key(2), Some("Grisu on U"), true).unwrap();
+        db.record_login(&ctr, &key(1), Some("Grisu"), true, ctr.platform().default_port()).unwrap();
+        db.record_login(&wiiu, &key(2), Some("Grisu on U"), true, wiiu.platform().default_port()).unwrap();
 
         let account = account_with(&db, "Grisu", "Grisu the Builder", &ctr);
         db.link_identity(&wiiu, account.id).unwrap();
@@ -1216,8 +1487,8 @@ mod tests {
         assert_eq!(played.len(), 2);
         assert!(played.iter().all(|p| p.seconds == 0 && p.still_linked));
 
-        db.add_playtime(&ctr, 600).unwrap();
-        db.add_playtime(&wiiu, 1800).unwrap();
+        db.add_playtime(&ctr, ctr.platform().default_port(), 600).unwrap();
+        db.add_playtime(&wiiu, wiiu.platform().default_port(), 1800).unwrap();
         db.unlink_identity(&wiiu, account.id).unwrap();
 
         let played = db.consoles_played_on(account.id).unwrap();
@@ -1251,12 +1522,12 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let ctr = id(0x1111_1111);
         let wiiu = PlatformId::new(Platform::Cafe, &principal_id_string(0x2222_2222)).unwrap();
-        db.record_login(&ctr, &key(1), None, true).unwrap();
-        db.record_login(&wiiu, &key(2), None, true).unwrap();
+        db.record_login(&ctr, &key(1), None, true, ctr.platform().default_port()).unwrap();
+        db.record_login(&wiiu, &key(2), None, true, wiiu.platform().default_port()).unwrap();
         let account = account_with(&db, "Grisu", "Grisu", &ctr);
         db.link_identity(&wiiu, account.id).unwrap();
-        db.add_playtime(&ctr, 600).unwrap();
-        db.add_playtime(&wiiu, 1800).unwrap();
+        db.add_playtime(&ctr, ctr.platform().default_port(), 600).unwrap();
+        db.add_playtime(&wiiu, wiiu.platform().default_port(), 1800).unwrap();
 
         db.raw(|conn| {
             conn.execute(
@@ -1282,8 +1553,8 @@ mod tests {
     fn linking_a_console_brings_the_hours_it_already_played() {
         let db = Db::in_memory().unwrap();
         let who = id(0x1111_1111);
-        db.record_login(&who, &key(1), None, true).unwrap();
-        db.add_playtime(&who, 3600).unwrap();
+        db.record_login(&who, &key(1), None, true, who.platform().default_port()).unwrap();
+        db.add_playtime(&who, who.platform().default_port(), 3600).unwrap();
         assert_eq!(db.playtime_for(&who).unwrap(), 3600, "no account yet");
 
         let account = account_with(&db, "Grisu", "Grisu", &who);
@@ -1297,7 +1568,7 @@ mod tests {
 
         // But hours played while it was off the account do come back with it.
         db.unlink_identity(&who, account.id).unwrap();
-        db.add_playtime(&who, 900).unwrap();
+        db.add_playtime(&who, who.platform().default_port(), 900).unwrap();
         // Off an account, a console answers with its own lifetime.
         assert_eq!(db.playtime_for(&who).unwrap(), 4500);
         db.link_identity(&who, account.id).unwrap();
@@ -1312,11 +1583,11 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let who = id(0x1111_1111);
         let other = id(0x3333_3333);
-        db.record_login(&who, &key(1), None, true).unwrap();
-        db.record_login(&other, &key(3), None, true).unwrap();
+        db.record_login(&who, &key(1), None, true, who.platform().default_port()).unwrap();
+        db.record_login(&other, &key(3), None, true, other.platform().default_port()).unwrap();
 
         let first = account_with(&db, "First", "First", &who);
-        db.add_playtime(&who, 1200).unwrap();
+        db.add_playtime(&who, who.platform().default_port(), 1200).unwrap();
         db.unlink_identity(&who, first.id).unwrap();
 
         let second = account_with(&db, "Second", "Second", &other);
@@ -1333,9 +1604,9 @@ mod tests {
     fn relinking_a_console_does_not_backdate_when_it_last_played() {
         let db = Db::in_memory().unwrap();
         let who = id(0x1111_1111);
-        db.record_login(&who, &key(1), None, true).unwrap();
+        db.record_login(&who, &key(1), None, true, who.platform().default_port()).unwrap();
         let account = account_with(&db, "Grisu", "Grisu", &who);
-        db.add_playtime(&who, 60).unwrap();
+        db.add_playtime(&who, who.platform().default_port(), 60).unwrap();
         let before = db.consoles_played_on(account.id).unwrap()[0].clone();
 
         db.unlink_identity(&who, account.id).unwrap();
@@ -1412,7 +1683,7 @@ mod tests {
 
         assert_eq!(db.bound_key(&who).unwrap(), None, "nobody has logged in yet");
 
-        let first = db.record_password_login(&who, account.id).unwrap();
+        let first = db.record_password_login(&who, account.id, Port::Alphax64).unwrap();
         assert!(first.first_claim);
         assert_eq!(first.account.map(|a| a.id), Some(account.id));
         assert_eq!(
@@ -1423,7 +1694,7 @@ mod tests {
 
         // Logging in again refreshes the row rather than claiming it a second
         // time, and it stays pointed at the same account.
-        let second = db.record_password_login(&who, account.id).unwrap();
+        let second = db.record_password_login(&who, account.id, Port::Alphax64).unwrap();
         assert!(!second.first_claim);
         assert_eq!(second.account.map(|a| a.id), Some(account.id));
     }

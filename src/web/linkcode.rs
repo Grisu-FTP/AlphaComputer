@@ -280,7 +280,7 @@ mod tests {
             let s = SigningKey::from_bytes(&[1; 32]);
             PublicKey::from_bytes(s.verifying_key().as_bytes()).unwrap()
         };
-        db.record_login(&id, &key, Some("Grisu"), true).unwrap();
+        db.record_login(&id, &key, Some("Grisu"), true, id.platform().default_port()).unwrap();
         (db, id)
     }
 

@@ -11,6 +11,7 @@
 use std::fmt;
 
 use super::platform_id::PlatformId;
+use super::port::Port;
 
 /// A handle is globally unique and is how one player refers to another across
 /// platforms. Compared case-insensitively so `Grisu` and `grisu` cannot both
@@ -169,6 +170,10 @@ pub struct Identity {
     pub platform_name: Option<String>,
     /// `None` until the player links this console to an account on the website.
     pub account: Option<AccountId>,
+    /// The build this console last logged in with -- one console may run
+    /// several. `None` for a row nobody has logged into since ports were
+    /// recorded.
+    pub last_port: Option<Port>,
 }
 
 /// The name shown beside a player, and where it came from. The provenance is
@@ -314,6 +319,7 @@ mod tests {
             platform_id: ctr(0x1234_5678),
             platform_name: Some("Grisu".into()),
             account: None,
+            last_port: None,
         };
         let name = resolve_display_name(&unlinked, None);
         assert!(matches!(name, DisplayName::Platform { .. }));
@@ -337,11 +343,13 @@ mod tests {
             platform_id: ctr(0x1111_1111),
             platform_name: Some("Steve".into()),
             account: None,
+            last_port: None,
         };
         let b = Identity {
             platform_id: ctr(0x2222_2222),
             platform_name: Some("Steve".into()),
             account: None,
+            last_port: None,
         };
         assert_ne!(
             resolve_display_name(&a, None).label(),
@@ -368,6 +376,7 @@ mod tests {
             platform_id: ctr(0x3333_3333),
             platform_name: None,
             account: None,
+            last_port: None,
         };
         let name = resolve_display_name(&anon, None);
         assert!(matches!(name, DisplayName::Anonymous { .. }));
@@ -395,6 +404,7 @@ mod tests {
             platform_id: ctr(0x4444_4444),
             platform_name: None,
             account: None,
+            last_port: None,
         };
         assert_eq!(can_link(&free, AccountId(1), 0), Ok(()));
         assert_eq!(

@@ -133,11 +133,27 @@ Ends whatever this login is sharing. Idempotent.
 
 | Cause | What happens |
 |---|---|
-| The uploader's login ends (no keepalive for 60 s, or it logged in again) | Deleted on the next sweep, within 5 s. |
+| The uploader's login ends (no keepalive for 60 s, or it logged in again), and no download is running or the upload was unfinished | Deleted on the next sweep, within 5 s. |
+| The uploader's login ends **while a download of the finished world is running** | Kept; see below. |
 | `Stop` | Deleted immediately. |
 | A second `Upload` from the same console | The first is deleted. |
 | The upload drops, stalls for 30 s, overruns `max_transfer_bytes`, or ends short | Deleted; downloads in progress get an `Error`. |
 | The server restarts | Everything is deleted. Nothing here is persisted. |
+
+### The host may leave
+
+A finished world whose uploader has gone **stays up while someone is
+downloading it, and new consoles may still join**. It ends on the next sweep
+once no download is running, or once the downloads fall below a floor:
+**1 MiB per 2 minutes, measured over the last 10 minutes** (all downloads of the
+world together). The floor is prorated while the share has lingered for less
+than 10 minutes and is not enforced in the first 2, so a download already under
+way when the host left is not judged on time it did not have. Without a floor,
+one console reading a byte a minute would hold a file and a slot for ever.
+
+An upload that is not finished does not linger -- nobody is left to finish it.
+`Stop` is the host saying they are done and still deletes at once. A new
+`Upload` from the same console still ends its old share, lingering or not.
 
 **A download that already started on a complete world may finish** after the
 share ends. It holds the file open; new downloads are refused. So a guest near

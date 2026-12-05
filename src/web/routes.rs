@@ -14,9 +14,9 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Deserialize;
 
-use crate::db::{Db, PlayStats, PlayedOn};
+use crate::db::{ConsoleRow, Db, PlayedOn};
 use crate::identity::account::{
-    clean_display_name, resolve_display_name, Account, DisplayName, Handle, Identity,
+    clean_display_name, resolve_display_name, Account, DisplayName, Handle,
 };
 use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
@@ -98,7 +98,7 @@ fn sign_in_and_redirect(token: &str, to: &str) -> Response {
 
 async fn home(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let totals = state.db.totals().unwrap_or_default();
-    let by_platform = state.db.playtime_by_platform().unwrap_or_default();
+    let by_port = state.db.playtime_by_port().unwrap_or_default();
     let (sessions, relays) = {
         let r = state.rendezvous.lock().expect("rendezvous mutex poisoned");
         (r.directory.len(), r.relay.len())
@@ -106,7 +106,7 @@ async fn home(State(state): State<WebState>, headers: HeaderMap) -> Response {
     page(
         "Home",
         viewer(&state, &headers).is_some(),
-        pages::home(&totals, &by_platform, sessions, relays),
+        pages::home(&totals, &by_port, sessions, relays),
     )
 }
 
@@ -310,7 +310,7 @@ fn require_account(state: &WebState, headers: &HeaderMap) -> Result<Account, Box
 }
 
 /// The consoles a viewer's profile should show, with their counters.
-fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<(Identity, PlayStats)> {
+fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<ConsoleRow> {
     let identities = match viewer.account {
         Some(account) => state.db.identities_for(account).unwrap_or_default(),
         None => viewer
@@ -327,7 +327,11 @@ fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<(Identity, PlayStats)>
                 .db
                 .stats_for(&identity.platform_id)
                 .unwrap_or_default();
-            (identity, stats)
+            let ports = state
+                .db
+                .playtime_by_port_for(&identity.platform_id)
+                .unwrap_or_default();
+            ConsoleRow { identity, stats, ports }
         })
         .collect()
 }
@@ -338,16 +342,17 @@ fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<(Identity, PlayStats)>
 /// has no history to read and is its own single entry -- it cannot have played
 /// anywhere else, because without an account there is nothing tying two
 /// consoles together.
-fn played_on_for(state: &WebState, viewer: &Viewer, consoles: &[(Identity, PlayStats)]) -> Vec<PlayedOn> {
+fn played_on_for(state: &WebState, viewer: &Viewer, consoles: &[ConsoleRow]) -> Vec<PlayedOn> {
     if let Some(account) = viewer.account {
         return state.db.consoles_played_on(account).unwrap_or_default();
     }
     consoles
         .iter()
-        .map(|(identity, stats)| PlayedOn {
-            platform_id: identity.platform_id.clone(),
-            platform_name: identity.platform_name.clone(),
-            seconds: stats.seconds_online,
+        .map(|row| PlayedOn {
+            platform_id: row.identity.platform_id.clone(),
+            platform_name: row.identity.platform_name.clone(),
+            port: row.identity.last_port,
+            seconds: row.stats.seconds_online,
             first_played: 0,
             last_played: 0,
             still_linked: false,
@@ -371,7 +376,7 @@ async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response 
             handle: account.handle.as_str().to_string(),
             name: account.display_name.clone(),
         },
-        (None, Some((identity, _))) => resolve_display_name(identity, None),
+        (None, Some(row)) => resolve_display_name(&row.identity, None),
         (None, None) => return Redirect::to("/login").into_response(),
     };
     page(

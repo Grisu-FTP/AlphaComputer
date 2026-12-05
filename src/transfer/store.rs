@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rand::{Rng, RngCore};
@@ -23,6 +24,20 @@ pub const CODE_LEN: usize = 6;
 /// those and only those, so a `transfer_dir` pointed at the wrong directory
 /// cannot take the database with it.
 const EXTENSION: &str = "acwt";
+
+/// **What keeps a share alive after its host has left.** A finished world stays
+/// up while someone is downloading it, but only while they really are: over the
+/// last [`LINGER_WINDOW`] the downloads together must have taken
+/// [`LINGER_MIN_BYTES`] per [`LINGER_STEP`]. Without a floor, one console that
+/// opens a download and then reads a byte a minute would hold a file and a slot
+/// open for ever.
+pub const LINGER_WINDOW: Duration = Duration::from_secs(10 * 60);
+pub const LINGER_STEP: Duration = Duration::from_secs(2 * 60);
+pub const LINGER_MIN_BYTES: u64 = 1 << 20;
+
+/// Delivered bytes are summed per second, so the record is at most
+/// `LINGER_WINDOW` entries however many frames went out.
+const BUCKET: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -54,6 +69,11 @@ pub struct Transfer {
     pub path: PathBuf,
     progress: watch::Sender<Progress>,
     downloads: AtomicUsize,
+    /// When the owner left with downloads still running. `None` while the owner
+    /// is online.
+    lingering_since: Mutex<Option<Instant>>,
+    /// Bytes sent to downloads, as (second, bytes), oldest first.
+    delivered: Mutex<Vec<(Instant, u64)>>,
 }
 
 impl Transfer {
@@ -93,6 +113,52 @@ impl Transfer {
 
     pub fn downloads(&self) -> usize {
         self.downloads.load(Ordering::Acquire)
+    }
+
+    /// Credits `bytes` that a download has just written to its console. Called
+    /// after the write, so a console that is not reading earns nothing.
+    pub fn record_sent(&self, now: Instant, bytes: u64) {
+        let mut log = self.delivered.lock().expect("transfer log mutex poisoned");
+        match log.last_mut() {
+            Some((at, total)) if now.saturating_duration_since(*at) < BUCKET => *total += bytes,
+            _ => log.push((now, bytes)),
+        }
+        let cutoff = now.checked_sub(LINGER_WINDOW);
+        if let Some(cutoff) = cutoff {
+            log.retain(|(at, _)| *at >= cutoff);
+        }
+    }
+
+    pub fn is_lingering(&self) -> bool {
+        self.lingering_since.lock().expect("transfer mutex poisoned").is_some()
+    }
+
+    /// Whether the downloads are taking enough to justify keeping a share
+    /// whose owner is gone. **The floor is prorated while the share is
+    /// younger than the window** -- it is `LINGER_MIN_BYTES` per `LINGER_STEP`
+    /// of the time it has lingered, up to the whole window -- and not enforced
+    /// at all in the first step, so a download that was already under way when
+    /// the host left is not judged on a minute it did not have.
+    fn keeping_up(&self, now: Instant) -> bool {
+        let Some(since) = *self.lingering_since.lock().expect("transfer mutex poisoned") else {
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < LINGER_STEP {
+            return true;
+        }
+        let window = elapsed.min(LINGER_WINDOW);
+        let required = LINGER_MIN_BYTES.saturating_mul(window.as_secs()) / LINGER_STEP.as_secs();
+        let from = now.checked_sub(window);
+        let got: u64 = self
+            .delivered
+            .lock()
+            .expect("transfer log mutex poisoned")
+            .iter()
+            .filter(|(at, _)| from.is_none_or(|f| *at >= f))
+            .map(|(_, n)| n)
+            .sum();
+        got >= required
     }
 }
 
@@ -192,6 +258,8 @@ impl Store {
             path,
             progress,
             downloads: AtomicUsize::new(0),
+            lingering_since: Mutex::new(None),
+            delivered: Mutex::new(Vec::new()),
         });
         map.insert(code, Arc::clone(&transfer));
         Ok(transfer)
@@ -241,10 +309,45 @@ impl Store {
         !ended.is_empty()
     }
 
-    /// The login tokens that own a share, for the sweep to check against the
-    /// rendezvous without holding both locks at once.
+    /// The login tokens that own a share and are still expected to be online,
+    /// for the sweep to check against the rendezvous without holding both locks
+    /// at once. A lingering share has no owner to wait for and is left out.
     pub fn owner_tokens(&self) -> Vec<[u8; TOKEN_LEN]> {
-        self.lock().values().map(|t| t.owner_token).collect()
+        self.lock()
+            .values()
+            .filter(|t| !t.is_lingering())
+            .map(|t| t.owner_token)
+            .collect()
+    }
+
+    /// The owner behind `token` is gone. **A complete world with a download
+    /// running is kept** (see [`LINGER_MIN_BYTES`]); anything else ends now --
+    /// an upload that is not finished has nobody left to finish it.
+    pub fn owner_left(&self, token: &[u8; TOKEN_LEN], now: Instant) {
+        let theirs: Vec<Arc<Transfer>> =
+            self.lock().values().filter(|t| &t.owner_token == token).cloned().collect();
+        for t in theirs {
+            if t.progress().complete && t.downloads() > 0 {
+                *t.lingering_since.lock().expect("transfer mutex poisoned") = Some(now);
+                tracing::info!(code = %t.code, "its owner left; kept while it is downloaded");
+            } else {
+                self.end(&t, "its owner went offline");
+            }
+        }
+    }
+
+    /// Ends every lingering share that nobody is downloading or whose
+    /// downloads have fallen below the floor.
+    pub fn sweep_lingering(&self, now: Instant) {
+        let lingering: Vec<Arc<Transfer>> =
+            self.lock().values().filter(|t| t.is_lingering()).cloned().collect();
+        for t in lingering {
+            if t.downloads() == 0 {
+                self.end(&t, "its owner went offline and nobody is downloading it");
+            } else if !t.keeping_up(now) {
+                self.end(&t, "its owner went offline and the downloads were too slow to keep it");
+            }
+        }
     }
 }
 
@@ -371,5 +474,104 @@ mod tests {
         assert_eq!(mine.progress().ended.as_deref(), Some("stopped"));
         assert!(theirs.progress().ended.is_none());
         assert!(theirs.path.exists());
+    }
+
+    fn complete(store: &Store, token: u8, n: u32) -> Arc<Transfer> {
+        let t = store.begin([token; 16], who(n), "A").unwrap();
+        t.complete();
+        t
+    }
+
+    #[test]
+    fn a_host_leaving_does_not_end_a_world_someone_is_downloading() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let t = complete(&store, 1, 1);
+        let _slot = t.try_download(2).unwrap();
+        let now = Instant::now();
+        store.owner_left(&[1; 16], now);
+        assert!(t.progress().ended.is_none());
+        assert!(store.find(&t.code).is_some(), "new downloads may still join");
+        assert!(store.owner_tokens().is_empty(), "no owner left to wait for");
+    }
+
+    #[test]
+    fn a_host_leaving_ends_a_world_nobody_is_downloading_or_still_uploading() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let idle = complete(&store, 1, 1);
+        let unfinished = store.begin([2; 16], who(2), "B").unwrap();
+        let _slot = unfinished.try_download(2).unwrap();
+        store.owner_left(&[1; 16], Instant::now());
+        store.owner_left(&[2; 16], Instant::now());
+        assert!(idle.progress().ended.is_some());
+        assert!(unfinished.progress().ended.is_some(), "nobody is left to finish the upload");
+    }
+
+    #[test]
+    fn a_lingering_world_ends_when_the_last_download_does() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let t = complete(&store, 1, 1);
+        let slot = t.try_download(2).unwrap();
+        let t0 = Instant::now();
+        store.owner_left(&[1; 16], t0);
+        store.sweep_lingering(t0);
+        assert!(t.progress().ended.is_none());
+        drop(slot);
+        store.sweep_lingering(t0);
+        assert!(t.progress().ended.is_some());
+        assert!(!t.path.exists());
+    }
+
+    #[test]
+    fn a_trickling_download_does_not_hold_a_world_open() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let t = complete(&store, 1, 1);
+        let _slot = t.try_download(2).unwrap();
+        let t0 = Instant::now();
+        store.owner_left(&[1; 16], t0);
+        // A byte a second is a download, but not a fast enough one.
+        for s in 0..600 {
+            t.record_sent(t0 + Duration::from_secs(s), 1);
+        }
+        store.sweep_lingering(t0 + Duration::from_secs(60));
+        assert!(t.progress().ended.is_none(), "the first step is a grace period");
+        store.sweep_lingering(t0 + Duration::from_secs(600));
+        assert!(t.progress().ended.is_some());
+    }
+
+    #[test]
+    fn a_download_taking_a_megabyte_every_two_minutes_keeps_the_world() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let t = complete(&store, 1, 1);
+        let _slot = t.try_download(2).unwrap();
+        let t0 = Instant::now();
+        store.owner_left(&[1; 16], t0);
+        // Half a megabyte a minute, for twenty minutes: past the window, so
+        // the rule is judged on exactly ten minutes of it.
+        for minute in 1..=20u64 {
+            let at = t0 + Duration::from_secs(minute * 60);
+            t.record_sent(at, LINGER_MIN_BYTES / 2);
+            store.sweep_lingering(at);
+            assert!(t.progress().ended.is_none(), "minute {minute}");
+        }
+        // And it stops: the window drains and the world goes.
+        store.sweep_lingering(t0 + Duration::from_secs(20 * 60 + 600));
+        assert!(t.progress().ended.is_some());
+    }
+
+    #[test]
+    fn the_record_of_what_was_sent_stays_bounded() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let t = complete(&store, 1, 1);
+        let t0 = Instant::now();
+        for ms in 0..1_000_000u64 {
+            t.record_sent(t0 + Duration::from_millis(ms), 1);
+        }
+        assert!(t.delivered.lock().unwrap().len() <= LINGER_WINDOW.as_secs() as usize + 1);
     }
 }

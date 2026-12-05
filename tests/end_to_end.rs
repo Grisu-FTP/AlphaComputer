@@ -15,10 +15,11 @@ use alphacomputer::identity::auth::{Challenge, AUTH_DOMAIN};
 use alphacomputer::identity::platform_id::{
     friend_code_for, principal_id_string, wii_u_user_id, Platform, PlatformId,
 };
+use alphacomputer::identity::port::Port;
 use alphacomputer::relay::{Action, Side};
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::wire::msg::{ClientMsg, ServerMsg, TOKEN_LEN};
-use alphacomputer::wire::PROTOCOL;
+use alphacomputer::wire::{OLDEST_PROTOCOL, PROTOCOL};
 
 /// A console, as far as the server is concerned.
 struct Console {
@@ -27,6 +28,10 @@ struct Console {
     addr: SocketAddr,
     token: [u8; TOKEN_LEN],
     name: String,
+    /// The build it says it is, and the protocol it says it in. Its console's
+    /// default port at the current protocol unless a test changes either.
+    port: Option<String>,
+    protocol: u16,
 }
 
 impl Console {
@@ -58,12 +63,38 @@ impl Console {
 
     fn with_identity(identity: PlatformId, addr: &str, name: &str, seed: u8) -> Self {
         Self {
-            identity,
             signing: SigningKey::from_bytes(&[seed; 32]),
             addr: addr.parse().unwrap(),
             token: [0; TOKEN_LEN],
             name: name.into(),
+            port: Some(identity_port(&identity)),
+            protocol: PROTOCOL,
+            identity,
         }
+    }
+
+    /// The same console, logging in as another build.
+    fn on_port(mut self, port: &str) -> Self {
+        self.port = Some(port.into());
+        self
+    }
+
+    /// The same console, built before ports were sent.
+    fn at_protocol_5(mut self) -> Self {
+        self.protocol = OLDEST_PROTOCOL;
+        self.port = None;
+        self
+    }
+
+    fn hello(&self) -> Vec<u8> {
+        ClientMsg::Hello {
+            protocol: self.protocol,
+            identity: self.identity.canonical(),
+            public_key: *self.signing.verifying_key().as_bytes(),
+            port: self.port.clone(),
+        }
+        .encode()
+        .unwrap()
     }
 
     /// One "I am still playing" ping, and what the server said it was worth.
@@ -78,13 +109,7 @@ impl Console {
 
     /// The full Hello / Challenge / Auth / AuthOk exchange.
     fn log_in(&mut self, server: &mut Rendezvous, now: Instant) -> (bool, String) {
-        let hello = ClientMsg::Hello {
-            protocol: PROTOCOL,
-            identity: self.identity.canonical(),
-            public_key: *self.signing.verifying_key().as_bytes(),
-        }
-        .encode()
-        .unwrap();
+        let hello = self.hello();
 
         let out = server.handle(self.addr, &hello, now);
         assert_eq!(out.len(), 1, "a hello gets exactly one reply");
@@ -120,9 +145,33 @@ impl Console {
     }
 }
 
+/// The tag a build of `identity`'s console sends by default.
+fn identity_port(identity: &PlatformId) -> String {
+    identity.platform().default_port().tag().to_string()
+}
+
 fn server() -> Rendezvous {
     let db = Arc::new(Db::in_memory().unwrap());
     Rendezvous::new(db, 64, 8, true, Some("203.0.113.1:7718".parse().unwrap()))
+}
+
+fn server_and_db() -> (Rendezvous, Arc<Db>) {
+    let db = Arc::new(Db::in_memory().unwrap());
+    (Rendezvous::new(Arc::clone(&db), 64, 8, true, None), db)
+}
+
+fn link_to_new_account(db: &Db, console: &Console) -> alphacomputer::identity::account::AccountId {
+    use alphacomputer::identity::account::Handle;
+    let account = db
+        .register_account(
+            &Handle::new("Grisu").unwrap(),
+            "Grisu the Builder",
+            &alphacomputer::identity::password::hash("a good long password").unwrap(),
+            None,
+        )
+        .unwrap();
+    db.link_identity(&console.identity, account.id).unwrap();
+    account.id
 }
 
 #[test]
@@ -397,13 +446,7 @@ fn the_login_says_where_world_sharing_is_and_whether_there_is_any() {
     let mut console = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
     let port_of = |server: &mut Rendezvous, console: &mut Console| {
         console.log_in(server, now);
-        let hello = ClientMsg::Hello {
-            protocol: PROTOCOL,
-            identity: console.identity.canonical(),
-            public_key: *console.signing.verifying_key().as_bytes(),
-        }
-        .encode()
-        .unwrap();
+        let hello = console.hello();
         let ServerMsg::Challenge { nonce, .. } = server.handle(console.addr, &hello, now)[0].msg
         else {
             panic!("expected a challenge");
@@ -429,9 +472,10 @@ fn the_login_says_where_world_sharing_is_and_whether_there_is_any() {
     assert_eq!(port_of(&mut server, &mut console), 7719);
 }
 
-/// The security property the whole identity design rests on.
+/// Taking an identity needs the key you offer to sign for it. Knowing the
+/// friend code and offering a key you cannot sign with gets nothing.
 #[test]
-fn a_forged_friend_code_does_not_get_you_someone_elses_identity() {
+fn a_new_key_that_cannot_sign_does_not_take_an_identity() {
     let now = Instant::now();
     let mut server = server();
 
@@ -442,13 +486,7 @@ fn a_forged_friend_code_does_not_get_you_someone_elses_identity() {
     // console and is trivially derivable anyway -- and connects from elsewhere
     // with its own key.
     let impostor = Console::new(0x1111_1111, "203.0.113.99:40000", "Grisu", 9);
-    let hello = ClientMsg::Hello {
-        protocol: PROTOCOL,
-        identity: impostor.identity.canonical(),
-        public_key: *impostor.signing.verifying_key().as_bytes(),
-    }
-    .encode()
-    .unwrap();
+    let hello = impostor.hello();
     let out = server.handle(impostor.addr, &hello, now);
     let ServerMsg::Challenge { nonce, .. } = &out[0].msg else {
         panic!("expected a challenge");
@@ -459,7 +497,8 @@ fn a_forged_friend_code_does_not_get_you_someone_elses_identity() {
         nonce: *nonce,
         issued_at: std::time::SystemTime::now(),
     };
-    let signature = impostor.signing.sign(&challenge.signing_payload());
+    // Offers its own key but signs with one it does not hold.
+    let signature = SigningKey::from_bytes(&[77; 32]).sign(&challenge.signing_payload());
     let auth = ClientMsg::Auth {
         signature: signature.to_bytes(),
         platform_name: Some("Grisu".into()),
@@ -674,6 +713,7 @@ fn a_pc_login_authenticates_with_a_password_not_a_key() {
         protocol: PROTOCOL,
         handle: "Grisu".into(),
         password: "a good long password".into(),
+        port: Some("alphax64".into()),
     }
     .encode()
     .unwrap();
@@ -726,6 +766,7 @@ fn a_wrong_pc_password_is_refused_without_a_key_exchange() {
             protocol: PROTOCOL,
             handle: handle.into(),
             password: password.into(),
+            port: Some("alphax64".into()),
         }
         .encode()
         .unwrap();
@@ -759,6 +800,7 @@ fn a_pc_login_has_no_link_code_or_unlink() {
         protocol: PROTOCOL,
         handle: "Grisu".into(),
         password: "a good long password".into(),
+        port: Some("alphax64".into()),
     }
     .encode()
     .unwrap();
@@ -1220,4 +1262,143 @@ fn several_users_on_one_wii_u_are_several_players() {
         db.playtime_by_platform().unwrap(),
         vec![(Platform::Cafe, 50)]
     );
+}
+
+/// A reinstalled system has no key file, so the console offers a new key for
+/// an identity bound to the old one. With no account holding it, that is
+/// accepted -- and every session the old key had is gone.
+#[test]
+fn a_console_that_lost_its_key_takes_its_identity_back() {
+    let now = Instant::now();
+    let mut server = server();
+
+    let mut before = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    before.log_in(&mut server, now);
+    let old_token = before.token;
+    let hours = ClientMsg::StillPlaying { token: old_token }.encode().unwrap();
+    assert!(matches!(server.handle(before.addr, &hours, now)[0].msg, ServerMsg::PlaytimeAck { .. }));
+
+    let mut after = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 2);
+    let (first_claim, _) = after.log_in(&mut server, now);
+    assert!(first_claim, "the console is told to show its new fingerprint");
+
+    let stale = ClientMsg::StillPlaying { token: old_token }.encode().unwrap();
+    assert!(
+        matches!(server.handle(before.addr, &stale, now)[0].msg, ServerMsg::AuthFail { .. }),
+        "the old login must not outlive its key"
+    );
+}
+
+/// Anyone with a new key can take an identity, linked or not -- a stricter
+/// rule lets a troll squat consoles their owners cannot recover. What a taker
+/// does not get is the account behind it.
+#[test]
+fn taking_a_linked_identity_leaves_the_account_behind() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+    let mut real = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    real.log_in(&mut server, now);
+    let account = link_to_new_account(&db, &real);
+
+    let mut taker = Console::new(0x1111_1111, "198.51.100.77:40000", "Grisu", 2);
+    let (first_claim, name) = taker.log_in(&mut server, now);
+    assert!(first_claim);
+    assert_ne!(name, "Grisu the Builder", "the account's name goes with the account");
+    assert!(db.identities_for(account).unwrap().is_empty());
+    assert!(db.account(account).unwrap().is_some(), "the account itself is untouched");
+
+    // And it goes back the same way.
+    let (_, _) = real.log_in(&mut server, now);
+}
+
+// ------------------------------------------------------------------- ports
+
+/// AlphaSwitch on a Switch and AlphaSwitch² on a Switch 2: **one namespace,
+/// two ports.** Each build runs on its own console only, so they are two
+/// identities as any two Switches are; what the port adds is which build each
+/// one is, and the front page counts their hours on separate rows.
+#[test]
+fn a_switch_and_a_switch_2_are_one_namespace_counted_under_two_ports() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+
+    let mut s1 = Console::switch(0x77, "203.0.113.20:60000", "Grisu", 2).on_port("alphaswitch");
+    let mut s2 = Console::switch(0x78, "203.0.113.21:60000", "Grisu", 3).on_port("alphaswitch2");
+    assert_eq!(s1.identity.platform(), s2.identity.platform(), "both are switch:");
+    assert!(s1.log_in(&mut server, now).0);
+    assert!(s2.log_in(&mut server, now).0);
+
+    let mut at = now;
+    s1.still_playing(&mut server, at);
+    s2.still_playing(&mut server, at);
+    at += Duration::from_secs(20);
+    s1.still_playing(&mut server, at);
+    at += Duration::from_secs(5);
+    s2.still_playing(&mut server, at);
+    server.flush_all_playtime();
+
+    let last = |c: &Console| db.identity(&c.identity).unwrap().unwrap().last_port;
+    assert_eq!(last(&s1), Some(Port::AlphaSwitch));
+    assert_eq!(last(&s2), Some(Port::AlphaSwitch2));
+    assert_eq!(
+        db.playtime_by_port().unwrap(),
+        vec![(Platform::Nx, Port::AlphaSwitch, 20), (Platform::Nx, Port::AlphaSwitch2, 25)]
+    );
+    assert_eq!(
+        db.playtime_by_platform().unwrap(),
+        vec![(Platform::Nx, 45)],
+        "and one namespace on the per-platform total"
+    );
+}
+
+/// The two catch-alls. A console this server has no namespace for logs in as
+/// `other:`, and a build it has not been told about -- or one claimed from a
+/// console it does not run on -- is filed as `other` rather than refused.
+#[test]
+fn an_unknown_console_and_an_unknown_port_both_log_in_as_other() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+
+    let unknown_console = PlatformId::new(Platform::Other, &wii_u_user_id(&[0x5a; 16])).unwrap();
+    let mut stranger = Console::with_identity(unknown_console, "192.0.2.40:51000", "Vita", 4)
+        .on_port("alphavita");
+    assert!(stranger.log_in(&mut server, now).0, "an unlisted console is let in");
+
+    let mut new_build =
+        Console::switch(0x78, "203.0.113.21:60000", "Grisu", 5).on_port("alphaswitch3");
+    assert!(new_build.log_in(&mut server, now).0, "an unlisted port is let in");
+
+    let mut confused = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1)
+        .on_port("alphaswitch2");
+    assert!(confused.log_in(&mut server, now).0, "a wrong port is a label, not a refusal");
+
+    let last = |c: &Console| db.identity(&c.identity).unwrap().unwrap().last_port;
+    assert_eq!(last(&stranger), Some(Port::Other));
+    assert_eq!(last(&new_build), Some(Port::Other));
+    assert_eq!(last(&confused), Some(Port::Other), "a 3DS is not running AlphaSwitch²");
+    assert_eq!(
+        db.playtime_by_port().unwrap(),
+        vec![
+            (Platform::Ctr, Port::Other, 0),
+            (Platform::Nx, Port::Other, 0),
+            (Platform::Other, Port::Other, 0),
+        ]
+    );
+}
+
+/// 3DAlpha and AlphaU are still at protocol 5 and send no port. They log in
+/// exactly as before and are filed under their console's one port.
+#[test]
+fn a_protocol_5_console_logs_in_under_its_consoles_default_port() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+
+    let mut ctr = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1).at_protocol_5();
+    let mut nx = Console::switch(0x77, "203.0.113.20:60000", "Grisu", 2).at_protocol_5();
+    assert!(ctr.log_in(&mut server, now).0);
+    assert!(nx.log_in(&mut server, now).0);
+    assert_eq!(db.identity(&ctr.identity).unwrap().unwrap().last_port, Some(Port::ThreeDAlpha));
+    assert_eq!(db.identity(&nx.identity).unwrap().unwrap().last_port, Some(Port::AlphaSwitch));
 }

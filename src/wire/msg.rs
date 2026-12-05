@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use super::codec::{Reader, WireError, Writer};
-use super::PROTOCOL;
+use super::{OLDEST_PROTOCOL, PORT_SINCE, PROTOCOL};
 
 pub const MAX_NAME: usize = 32;
 pub const MAX_ID: usize = 64;
@@ -145,6 +145,9 @@ pub enum ClientMsg {
         protocol: u16,
         identity: String,
         public_key: [u8; 32],
+        /// Which build is logging in (`identity::port`). Present from
+        /// [`PORT_SINCE`]; `None` is an older console, which named none.
+        port: Option<String>,
     },
     Auth {
         signature: [u8; 64],
@@ -160,6 +163,8 @@ pub enum ClientMsg {
         protocol: u16,
         handle: String,
         password: String,
+        /// As `Hello`'s.
+        port: Option<String>,
     },
     Keepalive {
         token: [u8; TOKEN_LEN],
@@ -217,12 +222,42 @@ pub enum ClientMsg {
     },
 }
 
+/// The first field of both `Hello`s, checked before anything after it is read.
+/// See [`OLDEST_PROTOCOL`] for why more than one version is accepted.
+fn read_protocol(r: &mut Reader) -> Result<u16, WireError> {
+    let protocol = r.u16()?;
+    if !(OLDEST_PROTOCOL..=PROTOCOL).contains(&protocol) {
+        return Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: protocol });
+    }
+    Ok(protocol)
+}
+
+/// A `Hello`'s port, which **the protocol decides the presence of**, never the
+/// bytes left over: a protocol-5 `Hello` with a string after it is trailing
+/// junk and refused as such, not read as a port.
+fn read_port(r: &mut Reader, protocol: u16) -> Result<Option<String>, WireError> {
+    if protocol >= PORT_SINCE {
+        Ok(Some(r.string(MAX_NAME)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The encoder's half of [`read_port`]. A missing port at a protocol that
+/// carries one is sent empty, which the server files as `other`.
+fn write_port(w: &mut Writer, protocol: u16, port: Option<&str>) {
+    if protocol >= PORT_SINCE {
+        w.string(port.unwrap_or(""), MAX_NAME);
+    }
+}
+
 impl ClientMsg {
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
         let mut w = match self {
-            ClientMsg::Hello { protocol, identity, public_key } => {
+            ClientMsg::Hello { protocol, identity, public_key, port } => {
                 let mut w = Writer::open(MsgId::Hello as u8);
                 w.u16(*protocol).string(identity, MAX_ID).bytes(public_key);
+                write_port(&mut w, *protocol, port.as_deref());
                 w
             }
             ClientMsg::Auth { signature, platform_name } => {
@@ -230,9 +265,10 @@ impl ClientMsg {
                 w.bytes(signature).opt_string(platform_name.as_deref(), MAX_NAME);
                 w
             }
-            ClientMsg::HelloPassword { protocol, handle, password } => {
+            ClientMsg::HelloPassword { protocol, handle, password, port } => {
                 let mut w = Writer::open(MsgId::HelloPassword as u8);
                 w.u16(*protocol).string(handle, MAX_NAME).string(password, MAX_PASSWORD);
+                write_port(&mut w, *protocol, port.as_deref());
                 w
             }
             ClientMsg::Keepalive { token } => {
@@ -297,16 +333,14 @@ impl ClientMsg {
         let id = MsgId::from_u8(r.u8()?)?;
         let msg = match id {
             MsgId::Hello => {
-                let protocol = r.u16()?;
                 // Refused here rather than deeper in: a version mismatch must
                 // not be parsed with this version's field layout.
-                if protocol != PROTOCOL {
-                    return Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: protocol });
-                }
+                let protocol = read_protocol(&mut r)?;
                 ClientMsg::Hello {
                     protocol,
                     identity: r.string(MAX_ID)?,
                     public_key: r.array::<32>()?,
+                    port: read_port(&mut r, protocol)?,
                 }
             }
             MsgId::Auth => ClientMsg::Auth {
@@ -314,16 +348,13 @@ impl ClientMsg {
                 platform_name: r.opt_string(MAX_NAME)?,
             },
             MsgId::HelloPassword => {
-                let protocol = r.u16()?;
-                // Same rule as `Hello`: a version mismatch must not be parsed
-                // with this version's field layout.
-                if protocol != PROTOCOL {
-                    return Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: protocol });
-                }
+                // Same rule as `Hello`.
+                let protocol = read_protocol(&mut r)?;
                 ClientMsg::HelloPassword {
                     protocol,
                     handle: r.string(MAX_NAME)?,
                     password: r.string(MAX_PASSWORD)?,
+                    port: read_port(&mut r, protocol)?,
                 }
             }
             MsgId::Keepalive => ClientMsg::Keepalive { token: r.array()? },
@@ -618,6 +649,13 @@ mod tests {
                 protocol: PROTOCOL,
                 identity: "3ds:000123456789".into(),
                 public_key: [7; 32],
+                port: Some("3dalpha".into()),
+            },
+            ClientMsg::Hello {
+                protocol: OLDEST_PROTOCOL,
+                identity: "switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40".into(),
+                public_key: [7; 32],
+                port: None,
             },
             ClientMsg::Auth { signature: [9; 64], platform_name: Some("Grisu".into()) },
             ClientMsg::Auth { signature: [0; 64], platform_name: None },
@@ -625,6 +663,13 @@ mod tests {
                 protocol: PROTOCOL,
                 handle: "Grisu".into(),
                 password: "correct horse battery staple".into(),
+                port: Some("alphax64".into()),
+            },
+            ClientMsg::HelloPassword {
+                protocol: OLDEST_PROTOCOL,
+                handle: "Grisu".into(),
+                password: "correct horse battery staple".into(),
+                port: None,
             },
             ClientMsg::Keepalive { token: [1; TOKEN_LEN] },
             ClientMsg::StillPlaying { token: [1; TOKEN_LEN] },
@@ -727,6 +772,54 @@ mod tests {
             ClientMsg::decode(&bytes),
             Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: PROTOCOL + 1 })
         );
+    }
+
+    /// Too old is refused the same way as too new.
+    #[test]
+    fn a_protocol_older_than_the_oldest_read_is_refused_at_hello() {
+        let mut w = Writer::open(MsgId::Hello as u8);
+        w.u16(OLDEST_PROTOCOL - 1).string("3ds:000123456789", MAX_ID).bytes(&[0u8; 32]);
+        let bytes = w.finish().unwrap();
+        assert_eq!(
+            ClientMsg::decode(&bytes),
+            Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: OLDEST_PROTOCOL - 1 })
+        );
+    }
+
+    /// The bytes a protocol-5 console sends today, written by hand rather than
+    /// by this encoder, so a change that broke them could not also "fix" the
+    /// test. 3DAlpha and AlphaU are still at 5 and must keep logging in.
+    #[test]
+    fn a_protocol_5_console_still_logs_in_and_names_no_port() {
+        let mut w = Writer::open(MsgId::Hello as u8);
+        w.u16(5).string("wiiu:0123456789", MAX_ID).bytes(&[1u8; 32]);
+        let bytes = w.finish().unwrap();
+        assert_eq!(
+            ClientMsg::decode(&bytes),
+            Ok(ClientMsg::Hello {
+                protocol: 5,
+                identity: "wiiu:0123456789".into(),
+                public_key: [1; 32],
+                port: None,
+            })
+        );
+    }
+
+    /// The protocol says whether a port is there, not the length: a
+    /// protocol-5 `Hello` with a string after it is refused, not read as one.
+    #[test]
+    fn a_port_on_a_protocol_that_has_none_is_trailing_junk() {
+        let mut w = Writer::open(MsgId::Hello as u8);
+        w.u16(5).string("switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40", MAX_ID).bytes(&[1u8; 32]);
+        w.string("alphaswitch2", MAX_NAME);
+        let bytes = w.finish().unwrap();
+        assert!(ClientMsg::decode(&bytes).is_err());
+
+        // And a protocol-6 one without it is short.
+        let mut w = Writer::open(MsgId::Hello as u8);
+        w.u16(6).string("switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40", MAX_ID).bytes(&[1u8; 32]);
+        let bytes = w.finish().unwrap();
+        assert!(ClientMsg::decode(&bytes).is_err());
     }
 
     /// `HelloPassword` is the `pc` build's `Hello`, and follows the same rule.

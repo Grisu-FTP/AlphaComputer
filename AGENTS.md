@@ -17,7 +17,10 @@ sent back out, deleted. Never decompress, parse or validate one here.
   friend code is forgeable and the code says so in several places on purpose.
 - [docs/protocol.md](docs/protocol.md) before changing `src/wire/`. Bump
   `wire::PROTOCOL` for any shape change; two builds that disagree must refuse
-  each other at `Hello`, never misread each other's bytes.
+  each other at `Hello`, never misread each other's bytes. The one exception
+  is `OLDEST_PROTOCOL`: the server still reads protocol 5, because 6 only
+  appended a field to the `Hello`s and the version picks their layout. Raise it
+  with `PROTOCOL` the next time any other message changes.
 - [docs/transfer.md](docs/transfer.md) before changing `src/transfer/`. It has
   its own `TRANSFER_PROTOCOL`; bump that one, not `wire::PROTOCOL`.
 
@@ -50,7 +53,7 @@ sent back out, deleted. Never decompress, parse or validate one here.
 ## Tests
 
 ```sh
-cargo test              # 197, all of them fast
+cargo test              # 226, all of them fast
 cargo clippy --all-targets
 ```
 
@@ -77,10 +80,16 @@ Name a test after the property it defends, not the function it calls —
   and **a slot may have no NNID**, so `wiiu:` takes a device-scoped `u-<32 hex>`
   shape as well as a principal ID. AlphaU picks the bytes behind `u-`; this
   server only validates the shape.
-- **AlphaSwitch itself.** What is here is the `switch:` namespace: `u-<32 hex>`,
-  a hash of the local account the port computes (libnx gives a title no friend
-  code), plus a reserved 12-digit friend-code shape with no checksum, and the
-  `kAcHelloSwitch` vectors. The console half does not exist.
+- **AlphaSwitch on hardware.** The `switch:` namespace is `u-<32 hex>`, a hash
+  of the local account the port computes (libnx gives a title no friend code),
+  plus a reserved 12-digit friend-code shape with no checksum. The console half
+  is in `../AlphaSwitch` and speaks protocol 6, sending `alphaswitch` or
+  (the Switch 2 build) `alphaswitch2` as its port; it has passed its host
+  suite against `kAcHelloSwitch`/`kAcHelloSwitch2` but not reached this
+  server from a console.
+- **3DAlpha and AlphaU at protocol 6.** Both still send protocol 5 and are
+  filed under their console's one port. Moving them is AlphaSwitch's
+  `core/net/ac_wire` and `ac_identity` change synced over, plus a `Login::port`.
 - The console-side `StillPlaying` ping and the "total hours played" the
   `PlaytimeAck` carries for a port's own home screen. The server sends the
   number; nothing reads it yet.
@@ -106,8 +115,10 @@ two implementations honest and both should be kept working:
   prints this encoder's bytes for every message, and the console's test suite
   asserts its own encoder produces them and its decoder reads them back. The
   transfer port's frames are in the same file. **Re-run it whenever
-  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 4; the
-  console's `link::kProtocol` has to follow before the two will speak.
+  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 6, and
+  AlphaSwitch's copy (`../AlphaSwitch/tests/ac_wire_vectors.hpp`) is current.
+  3DAlpha's is still 5 and stays there until its encoder sends a port:
+  regenerating it first fails that suite's version check, which is the point.
 - `./build-host/3dalpha --online <server> host` and `... join <code>` in that
   repository drive two consoles through this server for real -- login,
   introduction, punch and a full session handshake; `... export <world dir>`

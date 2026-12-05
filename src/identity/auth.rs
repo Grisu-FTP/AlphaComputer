@@ -48,7 +48,7 @@ pub enum AuthError {
     WrongIdentity,
     #[error(
         "`{identity}` is already bound to a different key; \
-         if this is your console, recovery is a manual step"
+         if this is your console, unlink it from its account and log in again"
     )]
     KeyMismatch { identity: String },
 }
@@ -187,6 +187,9 @@ pub enum Outcome {
     Claimed,
     /// The key on file signed the nonce. Nothing to persist but `last_seen`.
     Returning,
+    /// The identity was bound to another key and no account held it, so the
+    /// offered key replaced it. Decided by the server, never by `verify`.
+    Rebound,
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! One TCP connection on the transfer port: an upload, a download or a stop.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -47,19 +47,23 @@ impl Service {
 
     /// Ends the shares whose owner is no longer logged in. Run on the same
     /// timer as the rendezvous sweep, after it.
+    ///
+    /// **A host that has gone does not end a finished world someone is still
+    /// downloading**; see `Store::owner_left` and the floor in `store`.
     pub fn sweep(&self) {
+        let now = Instant::now();
         let owners = self.store.owner_tokens();
-        if owners.is_empty() {
-            return;
+        if !owners.is_empty() {
+            // The two locks are never held together.
+            let gone: Vec<[u8; TOKEN_LEN]> = {
+                let r = self.rendezvous.lock().expect("rendezvous mutex poisoned");
+                owners.into_iter().filter(|t| r.identity_for(t).is_none()).collect()
+            };
+            for token in gone {
+                self.store.owner_left(&token, now);
+            }
         }
-        // The two locks are never held together.
-        let gone: Vec<[u8; TOKEN_LEN]> = {
-            let r = self.rendezvous.lock().expect("rendezvous mutex poisoned");
-            owners.into_iter().filter(|t| r.identity_for(t).is_none()).collect()
-        };
-        for token in gone {
-            self.store.end_owned_by(&token, "its owner went offline");
-        }
+        self.store.sweep_lingering(now);
     }
 }
 
@@ -303,6 +307,7 @@ async fn download<S: AsyncRead + AsyncWrite + Unpin>(
                 Err(_) => return Ok(()),
             }
             sent += n as u64;
+            transfer.record_sent(Instant::now(), n as u64);
             continue;
         }
         if now.complete {

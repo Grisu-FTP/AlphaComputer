@@ -70,6 +70,7 @@ fn main() {
                 protocol: PROTOCOL,
                 identity: "3ds:000123456789".into(),
                 public_key: [0x2a; 32],
+                port: Some("3dalpha".into()),
             },
         ),
         (
@@ -86,6 +87,7 @@ fn main() {
                 protocol: PROTOCOL,
                 handle: "Grisu".into(),
                 password: "correct horse battery staple".into(),
+                port: Some("alphax64".into()),
             },
         ),
         ("kAcKeepalive", ClientMsg::Keepalive { token }),
@@ -132,28 +134,35 @@ fn main() {
     // The same handshake from a Wii U, in both the shapes that namespace takes
     // -- a user whose slot has an NNID, and one whose slot has none -- so
     // AlphaU's encoder has bytes to check against before it has ever reached
-    // this server.
+    // this server. Each with the port its build sends.
     let cafe_hellos = [
-        ("kAcHelloWiiU", "wiiu:0123456789"),
+        ("kAcHelloWiiU", "wiiu:0123456789", "alphau"),
         // AlphaSwitch: a hash of the local account, the same shape as above.
-        ("kAcHelloSwitch", "switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40"),
+        ("kAcHelloSwitch", "switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40", "alphaswitch"),
+        // AlphaSwitch², the Switch 2's build. The same id bytes as above, so
+        // the two vectors differ in the port alone.
+        ("kAcHelloSwitch2", "switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40", "alphaswitch2"),
         // Reserved for the day a title can read a friend code. Never sent yet.
-        ("kAcHelloSwitchFriendCode", "switch:123456789012"),
+        ("kAcHelloSwitchFriendCode", "switch:123456789012", "alphaswitch"),
         (
             "kAcHelloWiiULocal",
             "wiiu:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40",
+            "alphau",
         ),
+        // A console with no namespace of its own, and a port nobody added.
+        ("kAcHelloOther", "other:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40", "other"),
     ];
 
     println!("// What the console sends. The C++ encoder must produce these exactly.");
     for (name, msg) in &client {
         bytes(name, &msg.encode().unwrap());
     }
-    for (name, identity) in &cafe_hellos {
+    for (name, identity, port) in &cafe_hellos {
         let hello = ClientMsg::Hello {
             protocol: PROTOCOL,
             identity: (*identity).into(),
             public_key: [0x2a; 32],
+            port: Some((*port).into()),
         };
         bytes(name, &hello.encode().unwrap());
     }

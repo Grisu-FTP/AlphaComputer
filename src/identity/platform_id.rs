@@ -64,6 +64,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use super::port::Port;
+
 /// Which console family an ID came from. **This is the half that makes
 /// cross-play safe**: `3ds:000123456789` and `wiiu:0123456789` are two
 /// different players even when the same principal ID is inside both, and the
@@ -81,10 +83,20 @@ pub enum Platform {
     Cafe,
     /// A desktop build. The ID is an account handle, not a console number.
     Pc,
-    /// Nintendo Switch, for AlphaSwitch. One **user on one console**: the ID is
+    /// Nintendo Switch and Switch 2, for AlphaSwitch and AlphaSwitch² -- one
+    /// namespace, two [`Port`]s, because both read the same kind of Nintendo
+    /// account and send the same shape. One **user on one console**: the ID is
     /// a device-scoped `u-...` hash of the local account, or -- reserved, never
     /// sent yet -- a 12-digit friend code. See the module header.
     Nx,
+    /// A console with no namespace of its own: anything not listed above. The
+    /// ID is the device-scoped `u-<32 hex>` and nothing more -- this server
+    /// cannot say what the console is, and does not need to. **A console that
+    /// wants its own label, counters and ID shape gets a variant of its own**;
+    /// this one is the catch-all so an unlisted console can still log in and be
+    /// counted. Its port is whatever the login names, which is
+    /// [`Port::Other`] unless one is added that runs here.
+    Other,
 }
 
 impl Platform {
@@ -95,6 +107,7 @@ impl Platform {
             Platform::Cafe => "wiiu",
             Platform::Pc => "pc",
             Platform::Nx => "switch",
+            Platform::Other => "other",
         }
     }
 
@@ -104,13 +117,15 @@ impl Platform {
             "wiiu" => Some(Platform::Cafe),
             "pc" => Some(Platform::Pc),
             "switch" => Some(Platform::Nx),
+            "other" => Some(Platform::Other),
             _ => None,
         }
     }
 
     /// Every namespace, so that a migration or an admin page can enumerate
     /// them without a hand-maintained second list going stale.
-    pub const ALL: [Platform; 4] = [Platform::Ctr, Platform::Cafe, Platform::Pc, Platform::Nx];
+    pub const ALL: [Platform; 5] =
+        [Platform::Ctr, Platform::Cafe, Platform::Pc, Platform::Nx, Platform::Other];
 
     /// The console's name, for a page a person reads. The tag is the key and
     /// stays the key; this is the label beside it.
@@ -120,17 +135,21 @@ impl Platform {
             Platform::Cafe => "Wii U",
             Platform::Pc => "PC",
             Platform::Nx => "Nintendo Switch",
+            Platform::Other => "Other",
         }
     }
 
-    /// Which port plays here. Display only -- this server never branches on it,
-    /// because it does not know what any of them are doing.
-    pub const fn port_name(self) -> &'static str {
+    /// The port a login from this console is filed under when it names none:
+    /// every login before protocol 6, which is when `Hello` began to carry
+    /// one. Each console had exactly one port until then, so this is not a
+    /// guess about the past. See [`Port`].
+    pub const fn default_port(self) -> Port {
         match self {
-            Platform::Ctr => "3DAlpha",
-            Platform::Cafe => "AlphaU",
-            Platform::Pc => "the desktop build",
-            Platform::Nx => "AlphaSwitch",
+            Platform::Ctr => Port::ThreeDAlpha,
+            Platform::Cafe => Port::AlphaU,
+            Platform::Pc => Port::Alphax64,
+            Platform::Nx => Port::AlphaSwitch,
+            Platform::Other => Port::Other,
         }
     }
 }
@@ -166,6 +185,8 @@ pub enum IdError {
     SwitchCodeLength(usize),
     #[error("a Switch user id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters")]
     SwitchUserId,
+    #[error("an `other` id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters")]
+    OtherUserId,
     #[error("a Switch friend code is decimal digits only")]
     SwitchCodeNotNumeric,
     #[error("a 3DS friend code is decimal digits only")]
@@ -206,6 +227,7 @@ impl PlatformId {
             Platform::Cafe => canonical_wii_u_id(raw)?,
             Platform::Pc => canonical_handle(raw)?,
             Platform::Nx => canonical_switch_id(raw)?,
+            Platform::Other => canonical_other_id(raw)?,
         };
         Ok(Self { platform, id })
     }
@@ -233,7 +255,7 @@ impl PlatformId {
             Platform::Cafe => self.id.parse().ok(),
             // Not a principal ID: neither Switch shape has a 32-bit number
             // behind it.
-            Platform::Pc | Platform::Nx => None,
+            Platform::Pc | Platform::Nx | Platform::Other => None,
         }
     }
 
@@ -257,7 +279,7 @@ impl PlatformId {
             Platform::Nx if self.id.len() == 12 => {
                 format!("SW-{}-{}-{}", &self.id[0..4], &self.id[4..8], &self.id[8..12])
             }
-            Platform::Nx | Platform::Cafe | Platform::Pc => self.id.clone(),
+            Platform::Nx | Platform::Cafe | Platform::Pc | Platform::Other => self.id.clone(),
         }
     }
 }
@@ -305,6 +327,18 @@ fn canonical_friend_code(raw: &str) -> Result<String, IdError> {
         return Err(IdError::FriendCodeChecksum);
     }
     Ok(digits)
+}
+
+/// The catch-all namespace's only shape: `other:u-<32 hex>`. Folded so
+/// `U-ABCD` and `u-abcd` are one id, like the other two device-scoped forms.
+fn canonical_other_id(raw: &str) -> Result<String, IdError> {
+    let folded = raw.trim().to_ascii_lowercase();
+    match folded.strip_prefix(WII_U_USER_PREFIX) {
+        Some(hex) if hex.len() == WII_U_USER_HEX && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(folded)
+        }
+        _ => Err(IdError::OtherUserId),
+    }
 }
 
 /// A Switch identity, in either of the two shapes `switch:` allows.
@@ -692,22 +726,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unlisted_port_gets_the_other_namespace_and_only_the_device_shape() {
+        let sent = format!("other:u-{}", "AB12".repeat(8));
+        let id: PlatformId = sent.parse().unwrap();
+        assert_eq!(id.platform(), Platform::Other);
+        assert_eq!(id.canonical(), sent.to_lowercase());
+        for bad in ["other:123456789012", "other:u-abc", "other:", "other:u-zz00zz00zz00zz00zz00zz00zz00zz00"] {
+            assert_eq!(bad.parse::<PlatformId>(), Err(IdError::OtherUserId), "{bad}");
+        }
+        // The same bytes under another namespace are another player.
+        let wiiu: PlatformId = format!("wiiu:u-{}", "ab12".repeat(8)).parse().unwrap();
+        assert_ne!(id, wiiu);
+    }
+
+    #[test]
     fn every_platform_tag_round_trips() {
         for p in Platform::ALL {
             assert_eq!(Platform::from_tag(p.tag()), Some(p));
         }
     }
 
-    /// Every namespace has a label and a port name, so a page that enumerates
-    /// `ALL` cannot reach one that renders blank.
+    /// Every namespace has a label and a default port, so a page that
+    /// enumerates `ALL` cannot reach one that renders blank -- and the default
+    /// runs on that console, or is the catch-all that runs on any.
     #[test]
     fn every_platform_has_something_to_call_itself() {
         for p in Platform::ALL {
             assert!(!p.label().is_empty(), "{p} has no label");
-            assert!(!p.port_name().is_empty(), "{p} has no port name");
+            assert!(!p.default_port().label().is_empty(), "{p} has no port");
+            assert!(p.default_port().console().is_none_or(|c| c == p), "{p}");
         }
-        assert_eq!(Platform::Cafe.port_name(), "AlphaU");
-        assert_eq!(Platform::Nx.port_name(), "AlphaSwitch");
+        assert_eq!(Platform::Cafe.default_port().label(), "AlphaU");
+        assert_eq!(Platform::Nx.default_port().label(), "AlphaSwitch");
     }
 
     #[test]

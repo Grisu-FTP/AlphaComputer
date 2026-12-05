@@ -11,8 +11,9 @@ use tower::ServiceExt;
 
 use alphacomputer::db::Db;
 use alphacomputer::identity::auth::PublicKey;
+use alphacomputer::identity::port::Port;
 use alphacomputer::identity::platform_id::{
-    friend_code_for, principal_id_string, Platform, PlatformId,
+    friend_code_for, principal_id_string, wii_u_user_id, Platform, PlatformId,
 };
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::web::linkcode;
@@ -90,11 +91,22 @@ impl Site {
         self.code_for(id, principal, name)
     }
 
+    /// A Switch user, on whichever of the two builds `port` says.
+    fn switch_code(&self, tag: u8, port: Port, name: &str) -> (PlatformId, String) {
+        let id = PlatformId::new(Platform::Nx, &wii_u_user_id(&[tag; 16])).unwrap();
+        self.code_on(id, u32::from(tag), name, port)
+    }
+
     fn code_for(&self, id: PlatformId, principal: u32, name: &str) -> (PlatformId, String) {
+        let port = id.platform().default_port();
+        self.code_on(id, principal, name, port)
+    }
+
+    fn code_on(&self, id: PlatformId, principal: u32, name: &str, port: Port) -> (PlatformId, String) {
         use ed25519_dalek::SigningKey;
         let signing = SigningKey::from_bytes(&[(principal & 0xFF) as u8; 32]);
         let key = PublicKey::from_bytes(signing.verifying_key().as_bytes()).unwrap();
-        self.db.record_login(&id, &key, Some(name), true).unwrap();
+        self.db.record_login(&id, &key, Some(name), true, port).unwrap();
         let (code, _) = linkcode::issue(&self.db, &id).unwrap();
         (id, code)
     }
@@ -411,8 +423,8 @@ async fn a_profile_lists_every_console_the_player_has_played_on() {
     }
 
     // Playtime as the server would have credited it: two hours and half an hour.
-    site.db.add_playtime(&ctr, 7200).unwrap();
-    site.db.add_playtime(&wiiu, 1800).unwrap();
+    site.db.add_playtime(&ctr, ctr.platform().default_port(), 7200).unwrap();
+    site.db.add_playtime(&wiiu, wiiu.platform().default_port(), 1800).unwrap();
 
     let (_, body, _) = site.get("/me", Some(&token)).await;
     assert!(body.contains("Plays on"), "{body}");
@@ -453,7 +465,7 @@ async fn a_pc_login_cannot_be_unlinked_from_the_website() {
     let account = site.db.account_by_handle("Grisu").unwrap().unwrap();
 
     let pc = PlatformId::new(Platform::Pc, "grisu").unwrap();
-    site.db.record_password_login(&pc, account.id).unwrap();
+    site.db.record_password_login(&pc, account.id, Port::Alphax64).unwrap();
 
     let (status, body, _) = site
         .post("/settings/unlink", &format!("identity={}", pc.canonical().replace(':', "%3A")), Some(&token))
@@ -466,25 +478,66 @@ async fn a_pc_login_cannot_be_unlinked_from_the_website() {
     );
 }
 
-/// The front page counts the hours, and splits them by platform once there is
-/// more than one platform to split.
+/// The front page counts the hours, and splits them by console and port once
+/// there is more than one to split.
 #[tokio::test]
-async fn the_front_page_reports_hours_played_per_platform() {
+async fn the_front_page_reports_hours_played_per_port() {
     let site = Site::new();
 
     let (status, body, _) = site.get("/", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(r#"Total hours played</th><td class="num">0.0<"#), "{body}");
-    assert!(!body.contains("Hours by platform"), "nothing played yet: {body}");
+    assert!(!body.contains("Hours by port"), "nothing played yet: {body}");
 
     let (ctr, _) = site.console_code(0x1111_1111, "Grisu");
     let (wiiu, _) = site.wii_u_code(0x2222_2222, "GrisuOnU");
-    site.db.add_playtime(&ctr, 3600).unwrap();
-    site.db.add_playtime(&wiiu, 1800).unwrap();
+    site.db.add_playtime(&ctr, ctr.platform().default_port(), 3600).unwrap();
+    site.db.add_playtime(&wiiu, wiiu.platform().default_port(), 1800).unwrap();
 
     let (_, body, _) = site.get("/", None).await;
     assert!(body.contains(r#"Total hours played</th><td class="num">1.5<"#), "{body}");
-    assert!(body.contains("Hours by platform"), "{body}");
+    assert!(body.contains("Hours by port"), "{body}");
     assert!(body.contains("3DAlpha"), "{body}");
     assert!(body.contains("AlphaU"), "{body}");
+    assert!(!body.contains("AlphaSwitch"), "no Switch row before a Switch plays: {body}");
+}
+
+/// A Switch and a Switch 2 on one account, through the real router. Each is
+/// named for what it is in "Plays on" and in the console list, the console
+/// list opens to each one's hours on its own build, and the front page puts the
+/// two builds on two consoles' rows.
+#[tokio::test]
+async fn a_switch_and_a_switch_2_are_told_apart_on_the_profile_and_the_front_page() {
+    let site = Site::new();
+    let (_, _, token) = site.post("/register", GOOD, None).await;
+    let token = token.expect("registering signs you in");
+
+    let (s1, s1_code) = site.switch_code(1, Port::AlphaSwitch, "Grisu");
+    let (s2, s2_code) = site.switch_code(2, Port::AlphaSwitch2, "Grisu");
+    for code in [&s1_code, &s2_code] {
+        let (status, body, _) = site
+            .post("/settings/link", &format!("code={code}"), Some(&token))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    site.db.add_playtime(&s1, Port::AlphaSwitch, 3600).unwrap();
+    site.db.add_playtime(&s2, Port::AlphaSwitch2, 1800).unwrap();
+
+    let (_, body, _) = site.get("/me", Some(&token)).await;
+    assert!(
+        body.contains("Nintendo Switch (1.0 h) &middot; Nintendo Switch 2 (0.5 h)"),
+        "{body}"
+    );
+    assert!(body.contains("<summary>switch</summary>"), "{body}");
+    assert!(body.contains("<summary>switch 2</summary>"), "{body}");
+    assert!(body.contains(r#"<td class="tag">AlphaSwitch</td><td class="num">1.0 h<"#), "{body}");
+    assert!(body.contains(r#"<td class="tag">AlphaSwitch²</td><td class="num">0.5 h<"#), "{body}");
+    assert!(!body.contains("Last port"), "{body}");
+
+    let (_, home, _) = site.get("/", None).await;
+    assert!(
+        home.contains(r#"<tr><td>Nintendo Switch 2</td><td class="tag">AlphaSwitch²</td>"#),
+        "{home}"
+    );
+    assert!(home.contains(r#"<tr><td>Nintendo Switch</td><td class="tag">AlphaSwitch</td>"#), "{home}");
 }

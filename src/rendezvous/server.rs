@@ -16,6 +16,7 @@ use crate::directory::{Directory, DirectoryError};
 use crate::identity::account::{resolve_display_name, Identity};
 use crate::identity::auth::{AuthError, Challenge, Outcome, PublicKey};
 use crate::identity::platform_id::{Platform, PlatformId};
+use crate::identity::port::Port;
 use crate::relay::Relay;
 use crate::rendezvous::punch::{candidates_for, Attempt, PunchState, Side, PUNCH_WINDOW};
 use crate::web::linkcode;
@@ -49,6 +50,8 @@ pub const PLAYTIME_FLUSH: u32 = 60;
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub identity: PlatformId,
+    /// The build this login came from. Its playtime is filed under it.
+    pub port: Port,
     pub display_name: String,
     pub addr: SocketAddr,
     pub last_seen: Instant,
@@ -63,6 +66,14 @@ pub struct Peer {
     /// The player's lifetime seconds, read once at login and carried forward,
     /// so a `PlaytimeAck` can answer without a query per ping.
     pub total_seconds: u32,
+}
+
+/// A `Hello` waiting for its `Auth`.
+struct PendingLogin {
+    challenge: Challenge,
+    key: PublicKey,
+    port: Port,
+    at: Instant,
 }
 
 /// One datagram to send. The loop does the sending; the handler stays testable.
@@ -83,7 +94,7 @@ pub struct Rendezvous {
     transfer_port: u16,
     peers: HashMap<[u8; TOKEN_LEN], Peer>,
     /// Keyed by the address the Hello came from -- there is no token yet.
-    challenges: HashMap<SocketAddr, (Challenge, PublicKey, Instant)>,
+    challenges: HashMap<SocketAddr, PendingLogin>,
     attempts: HashMap<u64, Attempt>,
 }
 
@@ -135,14 +146,14 @@ impl Rendezvous {
     /// through here**, or its last minute is lost.
     fn flush_playtime(db: &Db, peer: &mut Peer) {
         let owed = std::mem::take(&mut peer.owed_seconds);
-        Self::credit(db, &peer.identity, owed);
+        Self::credit(db, &peer.identity, peer.port, owed);
     }
 
-    fn credit(db: &Db, identity: &PlatformId, seconds: u32) {
+    fn credit(db: &Db, identity: &PlatformId, port: Port, seconds: u32) {
         if seconds == 0 {
             return;
         }
-        if let Err(e) = db.add_playtime(identity, seconds as i64) {
+        if let Err(e) = db.add_playtime(identity, port, seconds as i64) {
             tracing::error!(error = %e, %identity, "crediting playtime");
         }
     }
@@ -173,14 +184,14 @@ impl Rendezvous {
             }
         };
         match msg {
-            ClientMsg::Hello { identity, public_key, .. } => {
-                self.on_hello(from, &identity, &public_key, now)
+            ClientMsg::Hello { identity, public_key, port, .. } => {
+                self.on_hello(from, &identity, &public_key, port.as_deref(), now)
             }
             ClientMsg::Auth { signature, platform_name } => {
                 self.on_auth(from, &signature, platform_name.as_deref(), now)
             }
-            ClientMsg::HelloPassword { handle, password, .. } => {
-                self.on_hello_password(from, &handle, &password, now)
+            ClientMsg::HelloPassword { handle, password, port, .. } => {
+                self.on_hello_password(from, &handle, &password, port.as_deref(), now)
             }
             ClientMsg::Keepalive { token } => self.on_keepalive(from, &token, now),
             ClientMsg::StillPlaying { token } => self.on_still_playing(from, &token, now),
@@ -211,6 +222,7 @@ impl Rendezvous {
         from: SocketAddr,
         identity: &str,
         public_key: &[u8; 32],
+        port: Option<&str>,
         now: Instant,
     ) -> Vec<Outgoing> {
         let Ok(identity) = identity.parse::<PlatformId>() else {
@@ -225,9 +237,12 @@ impl Rendezvous {
                 msg: ServerMsg::AuthFail { reason: "that is not a valid public key".into() },
             }];
         };
+        // Decided now, from the namespace that was just validated, and never
+        // refused: see `Port::for_login`.
+        let port = Port::for_login(identity.platform(), port);
         let challenge = Challenge::issue(identity, SystemTime::now());
         let nonce = challenge.nonce;
-        self.challenges.insert(from, (challenge, key, now));
+        self.challenges.insert(from, PendingLogin { challenge, key, port, at: now });
         vec![Outgoing {
             to: from,
             msg: ServerMsg::Challenge { nonce, reflexive: from },
@@ -241,7 +256,7 @@ impl Rendezvous {
         platform_name: Option<&str>,
         now: Instant,
     ) -> Vec<Outgoing> {
-        let Some((challenge, key, _)) = self.challenges.remove(&from) else {
+        let Some(PendingLogin { challenge, key, port, .. }) = self.challenges.remove(&from) else {
             return vec![Outgoing {
                 to: from,
                 msg: ServerMsg::AuthFail { reason: "say hello first".into() },
@@ -256,22 +271,36 @@ impl Rendezvous {
         };
         let outcome = match challenge.verify(&key, signature, bound.as_ref(), SystemTime::now()) {
             Ok(outcome) => outcome,
-            Err(e) => {
-                // A key mismatch is the interesting one: either a squatted
-                // identity or a console that lost its key.
-                if matches!(e, AuthError::KeyMismatch { .. }) {
-                    tracing::warn!(identity = %challenge.identity, "refused: key mismatch");
+            Err(e @ AuthError::KeyMismatch { .. }) => {
+                match self.try_rebind(&challenge, &key, signature) {
+                    Some(outcome) => outcome,
+                    None => {
+                        tracing::warn!(identity = %challenge.identity, "refused: key mismatch");
+                        return vec![Outgoing {
+                            to: from,
+                            msg: ServerMsg::AuthFail { reason: e.to_string() },
+                        }];
+                    }
                 }
+            }
+            Err(e) => {
                 return vec![Outgoing {
                     to: from,
                     msg: ServerMsg::AuthFail { reason: e.to_string() },
                 }];
             }
         };
-        let first_claim = outcome == Outcome::Claimed;
-        let login = match self
-            .db
-            .record_login(&challenge.identity, &key, platform_name, first_claim)
+        // A rebind already wrote its key; only a fresh claim inserts a row. The
+        // console is still told `first_claim` after a rebind, so it shows the
+        // new fingerprint once -- the old one no longer means anything.
+        let first_claim = outcome != Outcome::Returning;
+        let login = match self.db.record_login(
+            &challenge.identity,
+            &key,
+            platform_name,
+            outcome == Outcome::Claimed,
+            port,
+        )
         {
             Ok(login) => login,
             Err(e) => {
@@ -281,7 +310,7 @@ impl Rendezvous {
         };
         // Re-check after the write: if a racing console won the claim, our key
         // is not the bound one and this login must not stand.
-        if first_claim && self.db.bound_key(&challenge.identity).ok().flatten() != Some(key) {
+        if outcome == Outcome::Claimed && self.db.bound_key(&challenge.identity).ok().flatten() != Some(key) {
             return vec![Outgoing {
                 to: from,
                 msg: ServerMsg::AuthFail {
@@ -295,12 +324,45 @@ impl Rendezvous {
         self.finish_login(
             from,
             challenge.identity,
+            port,
             display.label(),
             account_handle,
             first_claim,
             Some(key.fingerprint()),
             now,
         )
+    }
+
+    /// **A console that lost its key takes its identity back.** Reached only
+    /// when the bound key differs from the offered one. The one requirement is
+    /// that the offered key signs this login's nonce, the same check a first
+    /// claim gets. There is no account condition, on purpose: see
+    /// `Db::rebind_key`, which also cuts the account link. The login that
+    /// follows supersedes every session the old key had (`finish_login`).
+    ///
+    /// `None` means "refuse as a key mismatch".
+    fn try_rebind(
+        &self,
+        challenge: &Challenge,
+        key: &PublicKey,
+        signature: &[u8; 64],
+    ) -> Option<Outcome> {
+        // The same check a first claim gets: a mismatch skipped the signature.
+        challenge.verify(key, signature, None, SystemTime::now()).ok()?;
+        match self.db.rebind_key(&challenge.identity, key) {
+            Ok(true) => {
+                tracing::warn!(
+                    identity = %challenge.identity,
+                    "identity rebound to a new key; old sessions are dropped"
+                );
+                Some(Outcome::Rebound)
+            }
+            Ok(false) => None,
+            Err(e) => {
+                tracing::error!(error = %e, "rebinding a key");
+                None
+            }
+        }
     }
 
     /// **The `pc` build's whole login.** No public key, no `Challenge`, no
@@ -316,6 +378,7 @@ impl Rendezvous {
         from: SocketAddr,
         handle: &str,
         password: &str,
+        port: Option<&str>,
         now: Instant,
     ) -> Vec<Outgoing> {
         let account = match self.db.verify_password_login(handle, password) {
@@ -338,7 +401,8 @@ impl Rendezvous {
         // so this can never fail.
         let identity = PlatformId::new(Platform::Pc, account.handle.folded())
             .expect("a registered account handle is always a valid pc identity");
-        let login = match self.db.record_password_login(&identity, account.id) {
+        let port = Port::for_login(Platform::Pc, port);
+        let login = match self.db.record_password_login(&identity, account.id, port) {
             Ok(login) => login,
             Err(e) => {
                 tracing::error!(error = %e, "recording a pc login");
@@ -347,7 +411,16 @@ impl Rendezvous {
         };
         let display = resolve_display_name(&login.identity, login.account.as_ref());
         let account_handle = login.account.map(|a| a.handle.as_str().to_string());
-        self.finish_login(from, identity, display.label(), account_handle, login.first_claim, None, now)
+        self.finish_login(
+            from,
+            identity,
+            port,
+            display.label(),
+            account_handle,
+            login.first_claim,
+            None,
+            now,
+        )
     }
 
     /// The tail of every successful login, `pc` or console alike: a fresh
@@ -364,6 +437,7 @@ impl Rendezvous {
         &mut self,
         from: SocketAddr,
         identity: PlatformId,
+        port: Port,
         display_name: String,
         account_handle: Option<String>,
         first_claim: bool,
@@ -394,6 +468,7 @@ impl Rendezvous {
             token,
             Peer {
                 identity: identity.clone(),
+                port,
                 display_name: display_name.clone(),
                 addr: from,
                 last_seen: now,
@@ -404,7 +479,7 @@ impl Rendezvous {
             },
         );
         if first_claim {
-            tracing::info!(%identity, "new identity claimed");
+            tracing::info!(%identity, %port, "new identity claimed");
         }
         vec![Outgoing {
             to: from,
@@ -515,7 +590,8 @@ impl Rendezvous {
         } else {
             0
         };
-        Self::credit(&self.db, &identity, owed);
+        let port = peer.port;
+        Self::credit(&self.db, &identity, port, owed);
         vec![Outgoing {
             to: from,
             msg: ServerMsg::PlaytimeAck {
@@ -875,14 +951,14 @@ impl Rendezvous {
     /// shutdown**, which would otherwise lose up to [`PLAYTIME_FLUSH`] seconds
     /// per player -- a crash is allowed to cost that, an orderly stop is not.
     pub fn flush_all_playtime(&mut self) {
-        let owed: Vec<(PlatformId, u32)> = self
+        let owed: Vec<(PlatformId, Port, u32)> = self
             .peers
             .values_mut()
             .filter(|p| p.owed_seconds > 0)
-            .map(|p| (p.identity.clone(), std::mem::take(&mut p.owed_seconds)))
+            .map(|p| (p.identity.clone(), p.port, std::mem::take(&mut p.owed_seconds)))
             .collect();
-        for (identity, seconds) in owed {
-            Self::credit(&self.db, &identity, seconds);
+        for (identity, port, seconds) in owed {
+            Self::credit(&self.db, &identity, port, seconds);
         }
     }
 
@@ -905,16 +981,16 @@ impl Rendezvous {
                 peer.last_play_ping = None;
                 let owed = std::mem::take(&mut peer.owed_seconds);
                 if owed > 0 {
-                    stale.push((peer.identity.clone(), owed));
+                    stale.push((peer.identity.clone(), peer.port, owed));
                 }
             }
         }
-        for (identity, owed) in stale {
-            Self::credit(&self.db, &identity, owed);
+        for (identity, port, owed) in stale {
+            Self::credit(&self.db, &identity, port, owed);
         }
         self.peers.retain(|_, p| now.duration_since(p.last_seen) <= PEER_TIMEOUT);
         self.challenges
-            .retain(|_, (_, _, at)| now.duration_since(*at) <= CHALLENGE_SWEEP);
+            .retain(|_, pending| now.duration_since(pending.at) <= CHALLENGE_SWEEP);
         self.directory.sweep(now);
         self.relay.sweep(now);
 

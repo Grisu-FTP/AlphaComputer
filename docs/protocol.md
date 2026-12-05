@@ -18,18 +18,27 @@ Sharing a world is a separate TCP port with its own format — see
   message aimed at a spoofed source.
 - Trailing bytes are refused — sender and decoder disagreeing about a shape is
   worth catching, not ignoring.
-- `PROTOCOL` is checked at `Hello` **before any later field is interpreted**.
+- The protocol is checked at `Hello` **before any later field is interpreted**,
+  and it alone decides that `Hello`'s layout.
+- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (6).** The two
+  differ only in the `Hello`s, by a field appended at the end, so a protocol-5
+  console is read exactly as it was; every other message is the same bytes in
+  both. A server older than 6 refuses a protocol-6 console at `Hello`, as the
+  rule has always been. Raise `OLDEST_PROTOCOL` with `PROTOCOL` the next time
+  anything *other* than the `Hello`s changes shape.
 
 ## Handshake
 
 ```
-C -> S  0x01 Hello         u16 protocol, string identity, [32] public_key
+C -> S  0x01 Hello         u16 protocol, string identity, [32] public_key,
+                           string port                    (protocol 6; absent at 5)
 S -> C  0x02 Challenge     [32] nonce, addr reflexive
 C -> S  0x03 Auth          [64] signature, opt<string> platform_name
 S -> C  0x04 AuthOk        [16] token, string display_name, opt<string> handle,
                            bool first_claim, opt<string> key_fingerprint, u16 transfer_port
         0x05 AuthFail      string reason
-C -> S  0x06 HelloPassword u16 protocol, string handle, string password
+C -> S  0x06 HelloPassword u16 protocol, string handle, string password,
+                           string port                    (protocol 6; absent at 5)
 ```
 
 `transfer_port` is protocol 3: the TCP port world sharing listens on, on the
@@ -49,9 +58,12 @@ wiiu:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40  a user slot with no NNID
 switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40  a Switch user: a hash of its local account
 switch:123456789012                      reserved: a Switch friend code, not sent yet
 pc:grisu                                 an account handle, lowercased
+other:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40   a console with no namespace of its own
 ```
 
-A `switch:` id is **one user on one console**: libnx gives a title no friend
+`switch:` covers the Switch and the Switch 2: AlphaSwitch and AlphaSwitch² send
+the same shape, and are told apart by the [port](#the-port). A `switch:` id is
+**one user on one console**: libnx gives a title no friend
 code, so the port sends a hash of its local account (see
 [identity.md](identity.md)). The 12-digit form is reserved, accepted with or
 without `SW-`, and carries no check byte. Login is the same Ed25519 challenge as
@@ -60,6 +72,38 @@ every console namespace -- no new message, so `wire::PROTOCOL` does not move.
 A server that does not recognise a namespace, or a shape, refuses the `Hello`
 with `AuthFail`, so AlphaU, AlphaSwitch and 3DAlpha can share this port without either having
 to know what the other sends.
+
+### The port
+
+`port` is **which build** is logging in, where the identity's namespace is
+**which console family**. One namespace can have several: `switch:` is
+AlphaSwitch on a Switch and AlphaSwitch² on a Switch 2. Each build runs on its
+own console only, so a `switch:` identity is always one or the other, and the
+port is how the server tells which.
+
+```
+3dalpha       3DAlpha        on 3ds:
+alphau        AlphaU         on wiiu:
+alphax64      Alphax64       on pc:
+alphaswitch   AlphaSwitch    on switch:
+alphaswitch2  AlphaSwitch²   on switch:
+other         Other          on any console
+```
+
+**A port is a label, never refused.** A tag the server does not know, and a
+known one sent from a console it does not run on (`3ds:` saying
+`alphaswitch2`), is filed as `other` -- so a build nobody has added can log in
+and be counted the day it exists, and so can a console with no namespace of its
+own, as `other:u-<32 hex>`. Case and surrounding spaces are ignored. A
+protocol-5 `Hello` has no port and is filed under its console's only one (the
+first of each above; `other:` under `other`). See `src/identity/port.rs`.
+
+What the server does with it: hours per console and port
+(`identity_port_playtime`, credited to the login's port), which a profile's
+console list opens to and the front page sums per namespace and port; and
+`identity.last_port`, which names the console on a page -- AlphaSwitch² runs
+only on a Switch 2, so a `switch:` identity that last logged in with it is
+shown as a Switch 2.
 
 `reflexive` is the source address the server saw — the console's public address,
 free of charge, no STUN server needed.

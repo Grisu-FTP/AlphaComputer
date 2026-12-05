@@ -72,6 +72,7 @@ impl Harness {
             protocol: PROTOCOL,
             identity: identity.canonical(),
             public_key: *signing.verifying_key().as_bytes(),
+            port: Some("3dalpha".into()),
         }
         .encode()
         .unwrap();
@@ -262,6 +263,37 @@ async fn the_world_is_deleted_when_its_owner_goes_offline() {
     let guest = h.log_in(0x2222_2222);
     let mut down = h.open(Request::Download { token: guest, code }).await;
     assert!(down.expect_error().await.contains("no world"));
+}
+
+/// "The host may leave, and while a client is downloading the session stays
+/// open -- new ones may join."
+#[tokio::test]
+async fn a_world_outlives_its_host_while_a_download_holds_it_and_takes_new_guests() {
+    let h = Harness::new(limits()).await;
+    let host = h.log_in(0x1111_1111);
+    let (mut up, code) = start_upload(&h, host).await;
+    let world = blob(3 * DOWNLOAD_CHUNK, 5);
+    up.send(kind::DATA, &world).await;
+    up.send(kind::END, &frame::u64_payload(world.len() as u64)).await;
+    up.expect(kind::STORED).await;
+
+    // A download in progress, held directly so the test does not race the
+    // socket buffers swallowing a small world whole.
+    let share = h.service.store.find(&code).unwrap();
+    let slot = share.try_download(4).unwrap();
+
+    h.forget_every_console();
+    assert!(h.service.store.find(&code).is_some(), "the host left; the world stays");
+
+    let late = h.log_in(0x3333_3333);
+    let mut down = h.open(Request::Download { token: late, code: code.clone() }).await;
+    down.expect(kind::FOUND).await;
+    assert_eq!(down.read_world().await, world);
+
+    drop(slot);
+    h.service.sweep();
+    assert!(h.service.store.find(&code).is_none(), "nobody is downloading any more");
+    assert!(!share.path.exists());
 }
 
 #[tokio::test]

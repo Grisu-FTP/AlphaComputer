@@ -58,9 +58,22 @@ worth naming rather than papering over:
 - It requires knowing the target's friend code *and* getting there first.
 - It is detectable: the real owner is refused with "already bound to a different
   key", which is logged at `warn`.
-- Recovery is deliberately **out of band** — an operator clears the row after
-  satisfying themselves who the owner is. There is no self-service path, because
-  any self-service path would be exactly the hole this design closes.
+- Recovery is **by the console itself, with no ownership proof.** A console
+  that lost its key (a reinstalled system, a wiped SD card) logs in with a new
+  one; the new key signs the nonce, replaces the old (`Db::rebind_key`), every
+  login the old key had is superseded, and the console is told `first_claim`
+  so it shows the new fingerprint. Hours and stats stay -- they belong to the
+  identity, not the key.
+- **This is deliberate, and the cost is stated plainly.** Anyone who knows a
+  friend code can take that identity at any time, and its owner takes it back
+  the same way. The alternative -- a rule the real owner must satisfy -- lets a
+  troll squat consoles their owners cannot recover, which is worse than a tug
+  of war over a label that holds nothing but hours.
+- **A rebind cuts the account link.** A new key proves nothing about the
+  account behind the old one, so the taker gets the bare console, never the
+  account's name or session. The account is untouched and keeps the hours it
+  had counted. An unlink on the website or `ClientMsg::Unlink` is therefore
+  no longer needed to recover a console; it just ends the link.
 
 The key fingerprint is shown on the console on first claim and on the website, so
 a player has something to compare if an identity is ever disputed.
@@ -400,3 +413,32 @@ console moving to a second account cannot carry hours the first has counted.
   gone when that login is.
 - **Password recovery.** There is none, because nothing can send email yet. An
   account whose password is lost is an operator problem today.
+
+## The `other` namespace
+
+`other:u-<32 hex>` is for a console this server has no namespace for. It takes
+the device-scoped shape only -- there is nothing to say a friend code or a
+principal ID would mean -- and has its own label and counters, so an unlisted
+console can log in and be counted without being passed off as a 3DS or a PC. A
+console that wants more than that should get a variant of its own.
+
+## Ports: one namespace, several builds
+
+The namespace says which **console family** a player is on; from protocol 6 the
+`Hello` also says which **port** -- which build -- they are playing
+([protocol.md](protocol.md#the-port), `src/identity/port.rs`). The two used to
+be one fact, until the Switch got a second build: AlphaSwitch² for the
+Switch 2, on the same Nintendo accounts and the same `switch:u-` shape as
+AlphaSwitch. **Each build runs on one console only** -- AlphaSwitch crashes on
+a Switch 2 and AlphaSwitch² does not run on a Switch 1 -- so they never share a
+machine, a key file or an identity: the `AccountUid` behind `switch:u-` is per
+console, and a Switch and a Switch 2 were two identities already. Nothing about
+the namespace had to change; what the identity cannot say is which build sent
+it, so the port is carried beside it.
+
+**A port is a label and proves nothing.** It is not signed into the challenge,
+nothing is decided by it, and a wrong one costs only a wrong row on a page. So
+it is never refused: an unknown tag, or a known one from a console it does not
+run on, is `other`, which is the port-side twin of the `other:` namespace. A
+console that is not listed and a build that has not been added both log in,
+and both are counted, under `other`.
