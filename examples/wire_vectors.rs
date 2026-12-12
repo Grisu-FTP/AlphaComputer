@@ -7,7 +7,7 @@
 //! produced by the encoder the server actually runs, and the console's test
 //! suite asserts byte equality against it.
 //!
-//!     cargo run --example wire_vectors > ../3DAlpha/tests/ac_wire_vectors.hpp
+//!     cargo run --example wire_vectors > ../AlphaCore/tests/ac_wire_vectors.hpp
 //!
 //! Re-run it whenever `wire::PROTOCOL` or `transfer::frame::TRANSFER_PROTOCOL`
 //! moves.
@@ -15,7 +15,8 @@
 use std::net::SocketAddr;
 
 use alphacomputer::wire::msg::{
-    Candidate, CandidateKind, ClientMsg, ServerMsg, SessionInfo, TOKEN_LEN,
+    AccountSave, Candidate, CandidateKind, ClientMsg, SaveProfile, ServerMsg, SessionInfo,
+    SAVE_ID_LEN, TOKEN_LEN,
 };
 use alphacomputer::transfer::frame::{self, kind, Request, MAGIC, TRANSFER_PROTOCOL};
 use alphacomputer::wire::PROTOCOL;
@@ -261,6 +262,41 @@ fn main() {
                 ],
                 punch_token: [0x33; TOKEN_LEN],
                 window_ms: 3000,
+                guest: None,
+            },
+        ),
+        (
+            "kAcPunchNowGuest",
+            ServerMsg::PunchNow {
+                session_id: 9,
+                peer_name: "Steve#A1B2".into(),
+                candidates: vec![Candidate {
+                    addr: addr("203.0.113.9:40000"),
+                    kind: CandidateKind::Reflexive,
+                }],
+                punch_token: [0x33; TOKEN_LEN],
+                window_ms: 3000,
+                guest: Some(SaveProfile { console: [0x55; SAVE_ID_LEN], account: None }),
+            },
+        ),
+        (
+            "kAcPunchNowGuestLinked",
+            ServerMsg::PunchNow {
+                session_id: 9,
+                peer_name: "Steve#A1B2".into(),
+                candidates: vec![Candidate {
+                    addr: addr("203.0.113.9:40000"),
+                    kind: CandidateKind::Reflexive,
+                }],
+                punch_token: [0x33; TOKEN_LEN],
+                window_ms: 3000,
+                guest: Some(SaveProfile {
+                    console: [0x55; SAVE_ID_LEN],
+                    account: Some(AccountSave {
+                        save_id: [0x66; SAVE_ID_LEN],
+                        consoles: vec![[0x77; SAVE_ID_LEN], [0x55; SAVE_ID_LEN]],
+                    }),
+                }),
             },
         ),
         (

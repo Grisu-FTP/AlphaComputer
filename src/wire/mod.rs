@@ -35,8 +35,9 @@ pub use msg::{ClientMsg, ServerMsg, MsgId};
 /// since that login has none to show. 6 added the port to `Hello` and
 /// `HelloPassword` (see `identity::port`): one namespace has more than one
 /// build now -- AlphaSwitch and AlphaSwitch² both send `switch:` -- and the
-/// identity cannot say which.
-pub const PROTOCOL: u16 = 6;
+/// identity cannot say which. 7 added `PunchNowGuest`: a host is told whose
+/// save the guest it is being introduced to plays.
+pub const PROTOCOL: u16 = 7;
 
 /// **The oldest protocol this server still reads.** Protocol 6 changed only
 /// the two `Hello`s, and only by appending a field, so a protocol-5 console is
@@ -46,6 +47,9 @@ pub const PROTOCOL: u16 = 6;
 /// other message is byte-for-byte the same in both. A server older than 6
 /// still refuses a protocol-6 console at `Hello`, which is the rule.
 ///
+/// 7 changed no message at all: it added one, and only a login at
+/// [`GUEST_SAVES_SINCE`] is ever sent it.
+///
 /// Raise it together with `PROTOCOL` the next time any message *other* than
 /// the `Hello`s changes shape; a decoder that needs a login's version to read
 /// a later message is a decoder this one is not.
@@ -53,6 +57,10 @@ pub const OLDEST_PROTOCOL: u16 = 5;
 
 /// The first protocol whose `Hello`s carry a port.
 pub const PORT_SINCE: u16 = 6;
+
+/// The first protocol whose hosts are sent `PunchNowGuest`. An older host gets
+/// a plain `PunchNow` and keeps its guests' saves by name, as it always did.
+pub const GUEST_SAVES_SINCE: u16 = 7;
 
 /// Every datagram starts with this, so a stray packet on the port is dropped
 /// without being parsed. Four bytes: "ACMP".

@@ -18,7 +18,7 @@ use alphacomputer::identity::platform_id::{
 use alphacomputer::identity::port::Port;
 use alphacomputer::relay::{Action, Side};
 use alphacomputer::rendezvous::server::Rendezvous;
-use alphacomputer::wire::msg::{ClientMsg, ServerMsg, TOKEN_LEN};
+use alphacomputer::wire::msg::{ClientMsg, SaveProfile, ServerMsg, TOKEN_LEN};
 use alphacomputer::wire::{OLDEST_PROTOCOL, PROTOCOL};
 
 /// A console, as far as the server is concerned.
@@ -256,6 +256,111 @@ fn two_consoles_meet_and_punch_through() {
     .unwrap();
     assert!(server.handle(guest.addr, &report, now).is_empty());
     assert_eq!(server.relay.len(), 0, "a direct link must not allocate a relay");
+}
+
+/// `guest` joins `host`'s world, and what each was told about the other's save.
+fn introduce(
+    server: &mut Rendezvous,
+    host: &Console,
+    guest: &Console,
+    now: Instant,
+) -> (Option<SaveProfile>, Option<SaveProfile>, Vec<u8>) {
+    let open = ClientMsg::HostSession {
+        token: host.token,
+        world_name: "New World".into(),
+        game: "3ds".into(),
+        max_players: 4,
+        locked: false,
+        local_addr: None,
+    };
+    let out = server.handle(host.addr, &open.encode().unwrap(), now);
+    let ServerMsg::SessionOpened { session_id, .. } = out[0].msg else {
+        panic!("expected SessionOpened, got {:?}", out[0].msg);
+    };
+    let join = ClientMsg::JoinRequest {
+        token: guest.token,
+        join_code: None,
+        session_id,
+        local_addr: None,
+    };
+    let out = server.handle(guest.addr, &join.encode().unwrap(), now);
+    let told = |addr| {
+        let to = out.iter().find(|o| o.to == addr).expect("both consoles are told");
+        let ServerMsg::PunchNow { guest, .. } = &to.msg else {
+            panic!("expected PunchNow, got {:?}", to.msg);
+        };
+        (guest.clone(), to.msg.encode().unwrap())
+    };
+    let (to_host, bytes) = told(host.addr);
+    (to_host, told(guest.addr).0, bytes)
+}
+
+/// The whole of the linked-save feature as this server sees it: two consoles on
+/// one account are one save to a host, from the moment they are linked, and two
+/// again once one leaves.
+#[test]
+fn a_host_is_told_which_guests_share_an_account() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+    let mut host = Console::new(1, "198.51.100.10:50000", "Host", 1);
+    let mut old = Console::new(2, "203.0.113.20:60000", "Grisu", 2);
+    let mut new = Console::switch(3, "203.0.113.21:60000", "Grisu", 3);
+    for console in [&mut host, &mut old, &mut new] {
+        console.log_in(&mut server, now);
+    }
+
+    let (alone, to_guest, _) = introduce(&mut server, &host, &old, now);
+    let alone = alone.expect("a protocol-7 host is told whose save it is");
+    assert_eq!(alone.account, None);
+    assert_eq!(to_guest, None, "the guest is told nothing about the host");
+
+    // Linked while logged in, which is how the website does it.
+    let account = link_to_new_account(&db, &old);
+    db.link_identity(&new.identity, account).unwrap();
+    let from_old = introduce(&mut server, &host, &old, now).0.unwrap();
+    let from_new = introduce(&mut server, &host, &new, now).0.unwrap();
+    assert_eq!(from_old.console, alone.console, "its own save is still its own");
+    assert_ne!(from_old.console, from_new.console);
+    assert_eq!(from_old.account, from_new.account);
+    let linked = from_old.account.unwrap();
+    assert!(linked.consoles.contains(&from_old.console));
+    assert!(linked.consoles.contains(&from_new.console));
+
+    let unlink = ClientMsg::Unlink { token: old.token }.encode().unwrap();
+    server.handle(old.addr, &unlink, now);
+    assert_eq!(introduce(&mut server, &host, &old, now).0.unwrap(), alone);
+}
+
+/// **A friend code is enough to take an identity** (docs/identity.md), so a
+/// host must never be able to read one out of an introduction.
+#[test]
+fn an_introduction_does_not_give_away_the_guests_identity() {
+    let now = Instant::now();
+    let mut server = server();
+    let mut host = Console::new(1, "198.51.100.10:50000", "Host", 1);
+    let mut guest = Console::new(2, "203.0.113.20:60000", "Grisu", 2);
+    host.log_in(&mut server, now);
+    guest.log_in(&mut server, now);
+    let (_, _, bytes) = introduce(&mut server, &host, &guest, now);
+    let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    assert!(!holds(guest.identity.id().as_bytes()));
+    assert!(!holds(&2u32.to_be_bytes()) && !holds(&2u32.to_le_bytes()));
+}
+
+/// A host from before protocol 7 cannot read the longer message, and is not
+/// sent it.
+#[test]
+fn an_older_host_is_introduced_the_way_it_always_was() {
+    let now = Instant::now();
+    let mut server = server();
+    let mut host = Console::new(1, "198.51.100.10:50000", "Host", 1);
+    host.protocol = 6;
+    let mut guest = Console::new(2, "203.0.113.20:60000", "Grisu", 2);
+    host.log_in(&mut server, now);
+    guest.log_in(&mut server, now);
+    let (to_host, _, bytes) = introduce(&mut server, &host, &guest, now);
+    assert_eq!(to_host, None);
+    assert_eq!(bytes[4], 0x27);
 }
 
 #[test]

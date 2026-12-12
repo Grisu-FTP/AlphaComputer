@@ -21,7 +21,7 @@ use crate::relay::Relay;
 use crate::rendezvous::punch::{candidates_for, Attempt, PunchState, Side, PUNCH_WINDOW};
 use crate::web::linkcode;
 use crate::wire::msg::{ClientMsg, ServerMsg, TOKEN_LEN};
-use crate::wire::{WireError, MAGIC};
+use crate::wire::{WireError, GUEST_SAVES_SINCE, MAGIC};
 
 /// A console that has not been heard from in this long is forgotten.
 pub const PEER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -52,6 +52,8 @@ pub struct Peer {
     pub identity: PlatformId,
     /// The build this login came from. Its playtime is filed under it.
     pub port: Port,
+    /// What its `Hello` said it speaks, which decides the messages it is sent.
+    pub protocol: u16,
     pub display_name: String,
     pub addr: SocketAddr,
     pub last_seen: Instant,
@@ -73,6 +75,7 @@ struct PendingLogin {
     challenge: Challenge,
     key: PublicKey,
     port: Port,
+    protocol: u16,
     at: Instant,
 }
 
@@ -184,14 +187,14 @@ impl Rendezvous {
             }
         };
         match msg {
-            ClientMsg::Hello { identity, public_key, port, .. } => {
-                self.on_hello(from, &identity, &public_key, port.as_deref(), now)
+            ClientMsg::Hello { protocol, identity, public_key, port } => {
+                self.on_hello(from, protocol, &identity, &public_key, port.as_deref(), now)
             }
             ClientMsg::Auth { signature, platform_name } => {
                 self.on_auth(from, &signature, platform_name.as_deref(), now)
             }
-            ClientMsg::HelloPassword { handle, password, port, .. } => {
-                self.on_hello_password(from, &handle, &password, port.as_deref(), now)
+            ClientMsg::HelloPassword { protocol, handle, password, port } => {
+                self.on_hello_password(from, protocol, &handle, &password, port.as_deref(), now)
             }
             ClientMsg::Keepalive { token } => self.on_keepalive(from, &token, now),
             ClientMsg::StillPlaying { token } => self.on_still_playing(from, &token, now),
@@ -220,6 +223,7 @@ impl Rendezvous {
     fn on_hello(
         &mut self,
         from: SocketAddr,
+        protocol: u16,
         identity: &str,
         public_key: &[u8; 32],
         port: Option<&str>,
@@ -242,7 +246,7 @@ impl Rendezvous {
         let port = Port::for_login(identity.platform(), port);
         let challenge = Challenge::issue(identity, SystemTime::now());
         let nonce = challenge.nonce;
-        self.challenges.insert(from, PendingLogin { challenge, key, port, at: now });
+        self.challenges.insert(from, PendingLogin { challenge, key, port, protocol, at: now });
         vec![Outgoing {
             to: from,
             msg: ServerMsg::Challenge { nonce, reflexive: from },
@@ -256,7 +260,8 @@ impl Rendezvous {
         platform_name: Option<&str>,
         now: Instant,
     ) -> Vec<Outgoing> {
-        let Some(PendingLogin { challenge, key, port, .. }) = self.challenges.remove(&from) else {
+        let Some(PendingLogin { challenge, key, port, protocol, .. }) = self.challenges.remove(&from)
+        else {
             return vec![Outgoing {
                 to: from,
                 msg: ServerMsg::AuthFail { reason: "say hello first".into() },
@@ -325,6 +330,7 @@ impl Rendezvous {
             from,
             challenge.identity,
             port,
+            protocol,
             display.label(),
             account_handle,
             first_claim,
@@ -376,6 +382,7 @@ impl Rendezvous {
     fn on_hello_password(
         &mut self,
         from: SocketAddr,
+        protocol: u16,
         handle: &str,
         password: &str,
         port: Option<&str>,
@@ -415,6 +422,7 @@ impl Rendezvous {
             from,
             identity,
             port,
+            protocol,
             display.label(),
             account_handle,
             login.first_claim,
@@ -438,6 +446,7 @@ impl Rendezvous {
         from: SocketAddr,
         identity: PlatformId,
         port: Port,
+        protocol: u16,
         display_name: String,
         account_handle: Option<String>,
         first_claim: bool,
@@ -469,6 +478,7 @@ impl Rendezvous {
             Peer {
                 identity: identity.clone(),
                 port,
+                protocol,
                 display_name: display_name.clone(),
                 addr: from,
                 last_seen: now,
@@ -722,6 +732,19 @@ impl Rendezvous {
             return Self::error(from, "the host is not connected");
         };
         let guest_name = self.peer(token).map(|p| p.display_name.clone()).unwrap_or_default();
+        // **No introduction without it.** A host told nothing would open a
+        // fresh save for a player who has one there.
+        let guest = if host_peer.protocol >= GUEST_SAVES_SINCE {
+            match self.db.save_profile(&joiner) {
+                Ok(profile) => Some(profile),
+                Err(e) => {
+                    tracing::error!(error = %e, identity = %joiner, "reading a save profile");
+                    return Self::error(from, "the server could not read its database");
+                }
+            }
+        } else {
+            None
+        };
 
         if let Some(peer) = self.peers.get_mut(token) {
             peer.joined = Some(target);
@@ -743,6 +766,7 @@ impl Rendezvous {
                     candidates: candidates_for(from, local_addr),
                     punch_token,
                     window_ms,
+                    guest,
                 },
             },
             Outgoing {
@@ -753,6 +777,8 @@ impl Rendezvous {
                     candidates: candidates_for(session.host_reflexive, session.host_local),
                     punch_token,
                     window_ms,
+                    // The guest has no use for whose console the host is.
+                    guest: None,
                 },
             },
         ]

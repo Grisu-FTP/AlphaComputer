@@ -16,6 +16,7 @@ use crate::identity::auth::PublicKey;
 use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
 use crate::identity::port::Port;
+use crate::wire::msg::{AccountSave, SaveId, SaveProfile};
 
 /// One schema version. **Never edit a migration that has shipped** -- add
 /// another. `user_version` in the database file says which of these have run.
@@ -55,10 +56,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: include_str!("../migrations/0007_identity_port_playtime.sql"),
     },
+    Migration {
+        version: 8,
+        sql: include_str!("../migrations/0008_save_ids.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// Applies whatever is missing.
 ///
@@ -311,8 +316,8 @@ impl Db {
                 conn.execute(
                     "INSERT INTO identity
                        (platform, platform_id, public_key, platform_name, claimed_at, last_seen,
-                        last_port)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
+                        last_port, save_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, randomblob(16))
                      ON CONFLICT(platform, platform_id) DO NOTHING",
                     params![
                         id.platform().tag(),
@@ -378,8 +383,8 @@ impl Db {
                 conn.execute(
                     "INSERT INTO identity
                        (platform, platform_id, public_key, platform_name, account_id, claimed_at, last_seen,
-                        last_port)
-                     VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?4, ?5)",
+                        last_port, save_id)
+                     VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?4, ?5, randomblob(16))",
                     params![id.platform().tag(), id.id(), account.0, now, port.tag()],
                 )?;
                 conn.execute(
@@ -452,8 +457,8 @@ impl Db {
             }
             conn.execute(
                 "INSERT INTO account
-                   (handle_folded, handle, display_name, password_hash, email, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                   (handle_folded, handle, display_name, password_hash, email, created_at, save_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, randomblob(16))",
                 params![
                     handle.folded(),
                     handle.as_str(),
@@ -590,6 +595,40 @@ impl Db {
                 params![id.platform().tag(), id.id(), account.0],
             )?;
             Ok(())
+        })
+    }
+
+    /// Whose save a console plays when it joins somebody's world: its own id,
+    /// and -- when it is on an account -- the account's, with the ids of every
+    /// console on it.
+    ///
+    /// **Read at each join rather than kept from the login**, because a console
+    /// is linked on the website while it is logged in here, and the next world
+    /// it joins must already know. See docs/identity.md, "Save ids".
+    pub fn save_profile(&self, id: &PlatformId) -> Result<SaveProfile> {
+        self.with(|conn| {
+            let (console, account): (SaveId, Option<i64>) = conn
+                .query_row(
+                    "SELECT save_id, account_id FROM identity
+                     WHERE platform = ?1 AND platform_id = ?2",
+                    params![id.platform().tag(), id.id()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .context("reading a console's save id")?;
+            let Some(account) = account else {
+                return Ok(SaveProfile { console, account: None });
+            };
+            let save_id: SaveId = conn
+                .query_row("SELECT save_id FROM account WHERE id = ?1", params![account], |row| {
+                    row.get(0)
+                })
+                .context("reading an account's save id")?;
+            let mut stmt = conn.prepare(
+                "SELECT save_id FROM identity WHERE account_id = ?1 ORDER BY claimed_at",
+            )?;
+            let consoles =
+                stmt.query_map(params![account], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            Ok(SaveProfile { console, account: Some(AccountSave { save_id, consoles }) })
         })
     }
 
@@ -1245,6 +1284,55 @@ mod tests {
                 (Platform::Nx, Port::AlphaSwitch2, 60),
             ]
         );
+    }
+
+    /// Consoles and accounts from before save ids each get one of their own:
+    /// one id shared by two consoles would be one player's save handed to
+    /// another.
+    #[test]
+    fn everybody_from_before_save_ids_gets_one_of_their_own() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version <= 7) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 7").unwrap();
+        for n in 1..=3u32 {
+            conn.execute(
+                "INSERT INTO identity (platform, platform_id, public_key, claimed_at, last_seen)
+                 VALUES ('3ds', ?1, x'00', 0, 0)",
+                params![format!("{:012}", friend_code_for(n))],
+            )
+            .unwrap();
+        }
+        let db = Db::from_connection(conn).unwrap();
+        let ids: Vec<_> = (1..=3).map(|n| db.save_profile(&id(n)).unwrap().console).collect();
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+    }
+
+    /// Linking adds the account's save and takes nothing from the console's
+    /// own, which is what it goes back to.
+    #[test]
+    fn a_consoles_own_save_id_survives_linking_and_unlinking() {
+        let db = Db::in_memory().unwrap();
+        for (n, seed) in [(1, 1), (2, 2)] {
+            db.record_login(&id(n), &key(seed), None, true, Port::ThreeDAlpha).unwrap();
+        }
+        let before = db.save_profile(&id(1)).unwrap();
+        assert_eq!(before.account, None);
+
+        let account = account_with(&db, "grisu", "Grisu", &id(1));
+        db.link_identity(&id(2), account.id).unwrap();
+        let first = db.save_profile(&id(1)).unwrap();
+        let second = db.save_profile(&id(2)).unwrap();
+        assert_eq!(first.console, before.console);
+        assert_eq!(first.account, second.account, "one account, one save");
+        let linked = first.account.unwrap();
+        assert!(linked.consoles.contains(&first.console));
+        assert!(linked.consoles.contains(&second.console));
+        assert_eq!(linked.consoles.len(), 2);
+
+        db.unlink_identity(&id(1), account.id).unwrap();
+        assert_eq!(db.save_profile(&id(1)).unwrap(), before);
     }
 
     fn id(principal: u32) -> PlatformId {

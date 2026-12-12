@@ -20,11 +20,12 @@ Sharing a world is a separate TCP port with its own format — see
   worth catching, not ignoring.
 - The protocol is checked at `Hello` **before any later field is interpreted**,
   and it alone decides that `Hello`'s layout.
-- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (6).** The two
+- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (7).** 5 and 6
   differ only in the `Hello`s, by a field appended at the end, so a protocol-5
   console is read exactly as it was; every other message is the same bytes in
-  both. A server older than 6 refuses a protocol-6 console at `Hello`, as the
-  rule has always been. Raise `OLDEST_PROTOCOL` with `PROTOCOL` the next time
+  both. 7 changed no message: it added `PunchNowGuest`, which only a protocol-7
+  host is sent. **A server older than a console refuses it** at `Hello`, as the
+  rule has always been, so the server is updated before the consoles are. Raise `OLDEST_PROTOCOL` with `PROTOCOL` the next time
   anything *other* than the `Hello`s changes shape.
 
 ## Handshake
@@ -200,12 +201,24 @@ C -> S  0x24 ListSessions    [16] token, opt<string> game
 S -> C  0x25 SessionList     u8 count, [SessionInfo; count]
 C -> S  0x26 JoinRequest     [16] token, opt<string> code, u64 id, opt<addr> local
 S -> C  0x27 PunchNow        u64 id, string peer_name, [Candidate], [16] punch_token, u16 window_ms
+S -> C  0x2E PunchNowGuest   PunchNow's fields, then
+                             [16] console, opt<[16] account, [[16] console]>
 C -> S  0x28 PunchResult     [16] token, u64 id, bool connected
 S -> C  0x29 RelayAllocated  u64 id, addr relay, [16] token
 ```
 
 `PunchNow` goes to **both** consoles from one `JoinRequest`, with the same
 `punch_token`. See [nat-traversal.md](nat-traversal.md).
+
+**A protocol-7 host gets `PunchNowGuest` instead**: the same introduction, and
+whose save the guest plays in its world. `console` is the guest's own save id;
+when it is on an account, the account's save id follows with those of every
+console on it (at most 16). They are random and mean nothing but "the same
+player as last time" -- see [identity.md](identity.md#save-ids). It is an id of
+its own so that the id alone decides the layout, and it is one message rather
+than two so that an introduction cannot arrive without it. Which save a host
+then hands the guest is the host's business: AlphaCore's
+`core/net/guest_saves.hpp`.
 
 **`locked` means unlisted, not sealed.** A locked session is kept out of
 `browse`, and the only way into it is its six-character code -- `may_join` takes

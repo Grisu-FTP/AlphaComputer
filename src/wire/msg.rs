@@ -13,6 +13,10 @@ pub const MAX_CANDIDATES: usize = 4;
 pub const JOIN_CODE_LEN: usize = 6;
 pub const LINK_CODE_LEN: usize = 8;
 pub const TOKEN_LEN: usize = 16;
+pub const SAVE_ID_LEN: usize = 16;
+/// The consoles an introduction may name as one account's. Above
+/// `identity::account::MAX_LINKED_IDENTITIES` plus the account's own `pc` row.
+pub const MAX_ACCOUNT_CONSOLES: usize = 16;
 /// Long enough for any password `identity::password` will hash -- see its
 /// `MAX_LEN` -- while keeping a login datagram nowhere near `MAX_DATAGRAM`.
 /// A player typing more than this into a game client is not the case this
@@ -49,6 +53,11 @@ pub enum MsgId {
     LinkCode = 0x2B,
     Unlink = 0x2C,
     Unlinked = 0x2D,
+    /// `PunchNow` as a protocol-7 host gets it: the same fields, then whose
+    /// save the guest plays. **An id of its own rather than a longer
+    /// `PunchNow`**, so the id alone decides the layout and an older host is
+    /// still sent the message it can read.
+    PunchNowGuest = 0x2E,
     Error = 0xFF,
 }
 
@@ -79,6 +88,7 @@ impl MsgId {
             0x2B => LinkCode,
             0x2C => Unlink,
             0x2D => Unlinked,
+            0x2E => PunchNowGuest,
             0xFF => Error,
             other => return Err(WireError::UnknownMessage(other)),
         })
@@ -121,6 +131,52 @@ fn write_candidate(w: &mut Writer, c: &Candidate) {
 fn read_candidate(r: &mut Reader) -> Result<Candidate, WireError> {
     let kind = CandidateKind::from_u8(r.u8()?)?;
     Ok(Candidate { addr: r.addr()?, kind })
+}
+
+/// What a host files a guest's save under. Random, and opaque to everybody but
+/// this server: see docs/identity.md, "Save ids".
+pub type SaveId = [u8; SAVE_ID_LEN];
+
+/// Whose save a guest plays in somebody else's world.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveProfile {
+    /// The console itself, which is what it plays under while it is on no
+    /// account.
+    pub console: SaveId,
+    pub account: Option<AccountSave>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSave {
+    pub save_id: SaveId,
+    /// Every console on the account, the guest's own included. **The host needs
+    /// them all**: the account's save starts as the newest one any of them left
+    /// there, and that need not be the console that happens to join first.
+    pub consoles: Vec<SaveId>,
+}
+
+fn write_save_profile(w: &mut Writer, p: &SaveProfile) {
+    w.bytes(&p.console).bool(p.account.is_some());
+    if let Some(account) = &p.account {
+        let shown = account.consoles.len().min(MAX_ACCOUNT_CONSOLES);
+        w.bytes(&account.save_id).u8(shown as u8);
+        for console in &account.consoles[..shown] {
+            w.bytes(console);
+        }
+    }
+}
+
+fn read_save_profile(r: &mut Reader) -> Result<SaveProfile, WireError> {
+    let console = r.array()?;
+    let account = if r.bool()? {
+        Some(AccountSave {
+            save_id: r.array()?,
+            consoles: r.list(MAX_ACCOUNT_CONSOLES, |r| r.array())?,
+        })
+    } else {
+        None
+    };
+    Ok(SaveProfile { console, account })
 }
 
 /// A session as it appears in the browser list. Deliberately small: this is a
@@ -450,6 +506,9 @@ pub enum ServerMsg {
         punch_token: [u8; TOKEN_LEN],
         /// How long to keep trying before reporting failure.
         window_ms: u16,
+        /// Whose save the peer plays, for a host that reads it (protocol 7).
+        /// `None` to a guest, and to an older host; it picks the message id.
+        guest: Option<SaveProfile>,
     },
     RelayAllocated {
         session_id: u64,
@@ -533,8 +592,16 @@ impl ServerMsg {
                 }
                 w
             }
-            ServerMsg::PunchNow { session_id, peer_name, candidates, punch_token, window_ms } => {
-                let mut w = Writer::open(MsgId::PunchNow as u8);
+            ServerMsg::PunchNow {
+                session_id,
+                peer_name,
+                candidates,
+                punch_token,
+                window_ms,
+                guest,
+            } => {
+                let id = if guest.is_some() { MsgId::PunchNowGuest } else { MsgId::PunchNow };
+                let mut w = Writer::open(id as u8);
                 w.u64(*session_id).string(peer_name, MAX_NAME);
                 let shown = candidates.len().min(MAX_CANDIDATES);
                 w.u8(shown as u8);
@@ -542,6 +609,9 @@ impl ServerMsg {
                     write_candidate(&mut w, c);
                 }
                 w.bytes(punch_token).u16(*window_ms);
+                if let Some(guest) = guest {
+                    write_save_profile(&mut w, guest);
+                }
                 w
             }
             ServerMsg::RelayAllocated { session_id, relay, token } => {
@@ -608,12 +678,16 @@ impl ServerMsg {
                     })
                 })?,
             },
-            MsgId::PunchNow => ServerMsg::PunchNow {
+            MsgId::PunchNow | MsgId::PunchNowGuest => ServerMsg::PunchNow {
                 session_id: r.u64()?,
                 peer_name: r.string(MAX_NAME)?,
                 candidates: r.list(MAX_CANDIDATES, read_candidate)?,
                 punch_token: r.array()?,
                 window_ms: r.u16()?,
+                guest: match id {
+                    MsgId::PunchNowGuest => Some(read_save_profile(&mut r)?),
+                    _ => None,
+                },
             },
             MsgId::RelayAllocated => ServerMsg::RelayAllocated {
                 session_id: r.u64()?,
@@ -745,6 +819,23 @@ mod tests {
                 ],
                 punch_token: [5; TOKEN_LEN],
                 window_ms: 3000,
+                guest: None,
+            },
+            ServerMsg::PunchNow {
+                session_id: 9,
+                peer_name: "Steve#A1B2".into(),
+                candidates: vec![],
+                punch_token: [5; TOKEN_LEN],
+                window_ms: 3000,
+                guest: Some(SaveProfile { console: [7; SAVE_ID_LEN], account: None }),
+            },
+            ServerMsg::PunchNow {
+                session_id: 9,
+                peer_name: "Grisu".into(),
+                candidates: vec![],
+                punch_token: [5; TOKEN_LEN],
+                window_ms: 3000,
+                guest: Some(linked_profile()),
             },
             ServerMsg::RelayAllocated {
                 session_id: 9,
@@ -834,6 +925,16 @@ mod tests {
         );
     }
 
+    fn linked_profile() -> SaveProfile {
+        SaveProfile {
+            console: [7; SAVE_ID_LEN],
+            account: Some(AccountSave {
+                save_id: [8; SAVE_ID_LEN],
+                consoles: vec![[7; SAVE_ID_LEN], [9; SAVE_ID_LEN]],
+            }),
+        }
+    }
+
     /// Fuzzing the decoders with truncations of valid messages: none may panic.
     #[test]
     fn every_truncation_of_a_valid_message_is_handled() {
@@ -846,6 +947,7 @@ mod tests {
             }],
             punch_token: [5; TOKEN_LEN],
             window_ms: 3000,
+            guest: Some(linked_profile()),
         }
         .encode()
         .unwrap();

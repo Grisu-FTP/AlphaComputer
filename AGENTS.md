@@ -19,8 +19,9 @@ sent back out, deleted. Never decompress, parse or validate one here.
   `wire::PROTOCOL` for any shape change; two builds that disagree must refuse
   each other at `Hello`, never misread each other's bytes. The one exception
   is `OLDEST_PROTOCOL`: the server still reads protocol 5, because 6 only
-  appended a field to the `Hello`s and the version picks their layout. Raise it
-  with `PROTOCOL` the next time any other message changes.
+  appended a field to the `Hello`s and the version picks their layout, and 7
+  only added a message that older consoles are not sent. Raise it with
+  `PROTOCOL` the next time any other message changes.
 - [docs/transfer.md](docs/transfer.md) before changing `src/transfer/`. It has
   its own `TRANSFER_PROTOCOL`; bump that one, not `wire::PROTOCOL`.
 
@@ -87,9 +88,6 @@ Name a test after the property it defends, not the function it calls —
   (the Switch 2 build) `alphaswitch2` as its port; it has passed its host
   suite against `kAcHelloSwitch`/`kAcHelloSwitch2` but not reached this
   server from a console.
-- **3DAlpha and AlphaU at protocol 6.** Both still send protocol 5 and are
-  filed under their console's one port. Moving them is AlphaSwitch's
-  `core/net/ac_wire` and `ac_identity` change synced over, plus a `Login::port`.
 - The console-side `StillPlaying` ping and the "total hours played" the
   `PlaytimeAck` carries for a port's own home screen. The server sends the
   number; nothing reads it yet.
@@ -111,14 +109,12 @@ and the demultiplexing) and `platform/ctr/online.{hpp,cpp}`; world sharing is
 `core/net/world_share` and `platform/ctr/online_share`. Two things keep the
 two implementations honest and both should be kept working:
 
-- `cargo run --example wire_vectors > ../3DAlpha/tests/ac_wire_vectors.hpp`
+- `cargo run --example wire_vectors > ../AlphaCore/tests/ac_wire_vectors.hpp`
   prints this encoder's bytes for every message, and the console's test suite
   asserts its own encoder produces them and its decoder reads them back. The
   transfer port's frames are in the same file. **Re-run it whenever
-  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 6, and
-  AlphaSwitch's copy (`../AlphaSwitch/tests/ac_wire_vectors.hpp`) is current.
-  3DAlpha's is still 5 and stays there until its encoder sends a port:
-  regenerating it first fails that suite's version check, which is the point.
+  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 7. The
+  three ports share the one file through their `AlphaCore/` submodule.
 - `./build-host/3dalpha --online <server> host` and `... join <code>` in that
   repository drive two consoles through this server for real -- login,
   introduction, punch and a full session handshake; `... export <world dir>`

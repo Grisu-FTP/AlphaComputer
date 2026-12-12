@@ -356,6 +356,32 @@ already open**, with no re-login — tested.
 - Only a console the account actually holds may be unlinked — checked against the
   database, not taken from the form's hidden field.
 
+## Save ids
+
+A host keeps a save for every guest, and has to know the same player when they
+come back -- from another console too, once both are on one account. Only this
+server knows that, so it tells the host at the introduction
+([protocol.md](protocol.md#hosting-and-joining)).
+
+**What it tells is a random id, never the identity or a hash of it.** A friend
+code is enough to take a `3ds:` identity, by the rebind rule above, so a host
+that was shown one could take every guest's. A hash would not help: there are
+only 2^32 principal IDs to try. So `identity.save_id` and `account.save_id` are
+sixteen random bytes each (migration 8), and say only "the same one as before".
+
+- A console keeps its own id through a link and an unlink. That is what lets a
+  console that leaves an account go back to the save it had before.
+- The host is given the ids of **every** console on the account, because the
+  account's save starts as the newest one any of them left in that world.
+- Read from the database at each join, so a link made on the website counts from
+  the next world joined, with no new login.
+- **They are not credentials.** A host believes this server about who a guest
+  is, never the guest, so knowing somebody's save id gets nobody their save. A
+  world that is copied carries the ids in it, and that is fine.
+- A rebind keeps the console's id. Whoever takes an identity therefore gets the
+  saves that bare console left in other people's worlds, as they get its hours;
+  a linked account's are out of reach, because the rebind cuts the link.
+
 ## Playtime
 
 Hours played are **counted by this server from its own clock**, never taken from
