@@ -18,10 +18,14 @@ use alphacomputer::identity::platform_id::{
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::web::linkcode;
 use alphacomputer::web::routes::{router, WebState};
+use alphacomputer::wire::msg::{Beside, ClientMsg, ServerMsg};
+use alphacomputer::wire::PROTOCOL;
 
 struct Site {
     app: Router,
     db: Arc<Db>,
+    /// The control plane the pages read, for tests that also play.
+    rendezvous: Arc<Mutex<Rendezvous>>,
 }
 
 impl Site {
@@ -34,8 +38,9 @@ impl Site {
             true,
             None,
         )));
-        let app = router(WebState { db: Arc::clone(&db), rendezvous });
-        Self { app, db }
+        let app =
+            router(WebState { db: Arc::clone(&db), rendezvous: Arc::clone(&rendezvous) });
+        Self { app, db, rendezvous }
     }
 
     async fn get(&self, uri: &str, cookie: Option<&str>) -> (StatusCode, String, Option<String>) {
@@ -540,4 +545,52 @@ async fn a_switch_and_a_switch_2_are_told_apart_on_the_profile_and_the_front_pag
         "{home}"
     );
     assert!(home.contains(r#"<tr><td>Nintendo Switch</td><td class="tag">AlphaSwitch</td>"#), "{home}");
+}
+
+/// Who is playing beside a player, from the datagram to their own page -- and
+/// not to anybody else's.
+#[tokio::test]
+async fn a_profile_shows_who_is_playing_beside_the_player_while_they_do() {
+    let site = Site::new();
+    let (_, _, token) = site.post("/register", GOOD, None).await;
+    let owner = token.expect("registering signs you in");
+    let (_, _, token) = site
+        .post(
+            "/register",
+            "username=Steve&display=Steve&email=&password=another+long+password\
+             &confirm=another+long+password",
+            None,
+        )
+        .await;
+    let other = token.expect("registering signs you in");
+
+    let from = "198.51.100.10:50000".parse().unwrap();
+    let send = |msg: ClientMsg| {
+        let now = std::time::Instant::now();
+        site.rendezvous.lock().unwrap().handle(from, &msg.encode().unwrap(), now).remove(0).msg
+    };
+    let hello = ClientMsg::HelloPassword {
+        protocol: PROTOCOL,
+        handle: "Grisu".into(),
+        password: "a good long password".into(),
+        port: Some("alphax64".into()),
+    };
+    let ServerMsg::AuthOk { token, .. } = send(hello) else { panic!("the login is good") };
+    let (_, body, _) = site.get("/me", Some(&owner)).await;
+    assert!(!body.contains("Playing now"), "logged in is not playing: {body}");
+
+    send(ClientMsg::StillPlayingWith {
+        token,
+        beside: vec![Beside { name: "Guest <1>".into(), guest: true }],
+    });
+    let (_, body, _) = site.get("/me", Some(&owner)).await;
+    assert!(body.contains("Playing now"), "{body}");
+    assert!(body.contains(r#"Guest &lt;1&gt; <span class="tag">guest</span>"#), "{body}");
+    let (_, body, _) = site.get("/me", Some(&other)).await;
+    assert!(!body.contains("Guest &lt;1&gt;"), "{body}");
+
+    send(ClientMsg::StillPlaying { token });
+    let (_, body, _) = site.get("/me", Some(&owner)).await;
+    assert!(body.contains("Playing now"), "{body}");
+    assert!(!body.contains("Guest &lt;1&gt;"), "{body}");
 }

@@ -20,11 +20,12 @@ Sharing a world is a separate TCP port with its own format — see
   worth catching, not ignoring.
 - The protocol is checked at `Hello` **before any later field is interpreted**,
   and it alone decides that `Hello`'s layout.
-- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (7).** 5 and 6
+- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (8).** 5 and 6
   differ only in the `Hello`s, by a field appended at the end, so a protocol-5
   console is read exactly as it was; every other message is the same bytes in
-  both. 7 changed no message: it added `PunchNowGuest`, which only a protocol-7
-  host is sent. **A server older than a console refuses it** at `Hello`, as the
+  both. 7 changed no message: it added `PunchNowGuest`, which only a host at 7 or
+  later is sent. 8 likewise: it added `StillPlayingWith`, which an older console
+  never sends. **A server older than a console refuses it** at `Hello`, as the
   rule has always been, so the server is updated before the consoles are. Raise `OLDEST_PROTOCOL` with `PROTOCOL` the next time
   anything *other* than the `Hello`s changes shape.
 
@@ -136,6 +137,7 @@ C -> S  0x10 Keepalive       [16] token
 S -> C  0x11 KeepaliveAck    addr reflexive
 C -> S  0x12 StillPlaying    [16] token
 S -> C  0x13 PlaytimeAck     u16 credited_s, u32 total_s
+C -> S  0x14 StillPlayingWith [16] token, u8 count, [string name, bool guest; count]
 ```
 
 Every 10 s. Two jobs: holding the NAT mapping open, and re-learning the address
@@ -190,6 +192,26 @@ drops a peer — a timeout, a fresh login replacing it — flushes first.
 
 Protocol 4 added both messages.
 
+### Players beside the first
+
+A console in split screen has one login and up to four people at it.
+**`StillPlayingWith` is `StillPlaying` from such a console**, sent in its place,
+answered by the same `PlaytimeAck` and worth the same seconds. It names everybody
+but the player who is logged in (at most 8): `guest` is true for one on a local
+profile of that console, and false for one with a user of their own there.
+
+- **The whole list, every time.** A lost datagram is put right by the next ping,
+  and a plain `StillPlaying` says nobody is beside the player any more.
+- **In memory only**, on the login, and gone when the stretch of play ends or
+  the login does. They have no identity here: no row, no hours, no save id.
+- `SessionInfo.players` counts them, on the host's console and on every joined
+  one. **It may therefore exceed `max_players`**, which counts consoles: a place
+  in a session is a link, and they need none, so they never make one full.
+- Their names are shown on the player's own profile page while they play, and to
+  nobody else.
+
+Protocol 8 added it.
+
 ## Hosting and joining
 
 ```
@@ -210,7 +232,7 @@ S -> C  0x29 RelayAllocated  u64 id, addr relay, [16] token
 `PunchNow` goes to **both** consoles from one `JoinRequest`, with the same
 `punch_token`. See [nat-traversal.md](nat-traversal.md).
 
-**A protocol-7 host gets `PunchNowGuest` instead**: the same introduction, and
+**A host at protocol 7 or later gets `PunchNowGuest` instead**: the same introduction, and
 whose save the guest plays in its world. `console` is the guest's own save id;
 when it is on an account, the account's save id follows with those of every
 console on it (at most 16). They are random and mean nothing but "the same

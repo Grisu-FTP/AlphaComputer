@@ -41,6 +41,9 @@ sent back out, deleted. Never decompress, parse or validate one here.
   `PLAYTIME_MAX_STEP`. No message may ever carry a duration a console chose, and
   the credit must stay bounded by the wall-clock time that really passed --
   `pinging_faster_does_not_buy_a_single_second` is the test that says so.
+- **A player beside a console's first is a name in memory and nothing more**: no
+  identity, no hours, no row, and no place taken in a session. See
+  docs/protocol.md, "Players beside the first".
 - **Schema changes are migrations, never edits.** Add an entry to `MIGRATIONS`
   with the next version; do not touch one that has shipped. `CREATE TABLE IF NOT
   EXISTS` silently skips an existing table and the next statement then fails on a
@@ -113,7 +116,7 @@ two implementations honest and both should be kept working:
   prints this encoder's bytes for every message, and the console's test suite
   asserts its own encoder produces them and its decoder reads them back. The
   transfer port's frames are in the same file. **Re-run it whenever
-  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 7. The
+  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 8. The
   three ports share the one file through their `AlphaCore/` submodule.
 - `./build-host/3dalpha --online <server> host` and `... join <code>` in that
   repository drive two consoles through this server for real -- login,

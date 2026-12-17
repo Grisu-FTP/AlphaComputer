@@ -22,6 +22,9 @@ pub const MAX_ACCOUNT_CONSOLES: usize = 16;
 /// A player typing more than this into a game client is not the case this
 /// bound is for.
 pub const MAX_PASSWORD: usize = 128;
+/// The players one console may name beside its first. A console seats three at
+/// most today; the rest is room for a port that seats more.
+pub const MAX_BESIDE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -40,6 +43,7 @@ pub enum MsgId {
     KeepaliveAck = 0x11,
     StillPlaying = 0x12,
     PlaytimeAck = 0x13,
+    StillPlayingWith = 0x14,
     HostSession = 0x20,
     SessionOpened = 0x21,
     CloseSession = 0x22,
@@ -75,6 +79,7 @@ impl MsgId {
             0x11 => KeepaliveAck,
             0x12 => StillPlaying,
             0x13 => PlaytimeAck,
+            0x14 => StillPlayingWith,
             0x20 => HostSession,
             0x21 => SessionOpened,
             0x22 => CloseSession,
@@ -190,9 +195,34 @@ pub struct SessionInfo {
     /// Which port -- `3ds`, `wiiu`, `switch`. Cross-play is allowed, but a player should
     /// see what they are joining.
     pub game: String,
+    /// Everybody in the world, the players beside each console's first
+    /// included. **May be more than `max_players`**, which counts consoles.
     pub players: u8,
     pub max_players: u8,
     pub locked: bool,
+}
+
+/// Somebody playing on a console beside its first player, in split screen.
+/// **A name and nothing else**: they have no login, so this server has no
+/// identity for them, credits them no time and stores nothing about them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beside {
+    pub name: String,
+    /// Playing as a guest of the first player's, on a profile that exists on
+    /// that console only. False is somebody with a user of their own there.
+    pub guest: bool,
+}
+
+fn write_beside(w: &mut Writer, beside: &[Beside]) {
+    let shown = beside.len().min(MAX_BESIDE);
+    w.u8(shown as u8);
+    for b in &beside[..shown] {
+        w.string(&b.name, MAX_NAME).bool(b.guest);
+    }
+}
+
+fn read_beside(r: &mut Reader) -> Result<Vec<Beside>, WireError> {
+    r.list(MAX_BESIDE, |r| Ok(Beside { name: r.string(MAX_NAME)?, guest: r.bool()? }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +265,16 @@ pub enum ClientMsg {
     /// says how long. See `Rendezvous::on_still_playing`.
     StillPlaying {
         token: [u8; TOKEN_LEN],
+    },
+    /// **`StillPlaying` from a console with more than one player at it**, sent
+    /// in its place and worth exactly the same. Protocol 8.
+    ///
+    /// The whole list every time rather than who came and who went: a lost
+    /// datagram is then put right by the next one, and a plain `StillPlaying`
+    /// says that nobody is beside the first player any more.
+    StillPlayingWith {
+        token: [u8; TOKEN_LEN],
+        beside: Vec<Beside>,
     },
     HostSession {
         token: [u8; TOKEN_LEN],
@@ -337,6 +377,12 @@ impl ClientMsg {
                 w.bytes(token);
                 w
             }
+            ClientMsg::StillPlayingWith { token, beside } => {
+                let mut w = Writer::open(MsgId::StillPlayingWith as u8);
+                w.bytes(token);
+                write_beside(&mut w, beside);
+                w
+            }
             ClientMsg::HostSession { token, world_name, game, max_players, locked, local_addr } => {
                 let mut w = Writer::open(MsgId::HostSession as u8);
                 w.bytes(token)
@@ -415,6 +461,10 @@ impl ClientMsg {
             }
             MsgId::Keepalive => ClientMsg::Keepalive { token: r.array()? },
             MsgId::StillPlaying => ClientMsg::StillPlaying { token: r.array()? },
+            MsgId::StillPlayingWith => ClientMsg::StillPlayingWith {
+                token: r.array()?,
+                beside: read_beside(&mut r)?,
+            },
             MsgId::HostSession => ClientMsg::HostSession {
                 token: r.array()?,
                 world_name: r.string(MAX_NAME)?,
@@ -747,6 +797,8 @@ mod tests {
             },
             ClientMsg::Keepalive { token: [1; TOKEN_LEN] },
             ClientMsg::StillPlaying { token: [1; TOKEN_LEN] },
+            ClientMsg::StillPlayingWith { token: [1; TOKEN_LEN], beside: two_beside() },
+            ClientMsg::StillPlayingWith { token: [1; TOKEN_LEN], beside: vec![] },
             ClientMsg::HostSession {
                 token: [2; TOKEN_LEN],
                 world_name: "New World".into(),
@@ -923,6 +975,44 @@ mod tests {
             ClientMsg::decode(&bytes),
             Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: PROTOCOL + 1 })
         );
+    }
+
+    fn two_beside() -> Vec<Beside> {
+        vec![
+            Beside { name: "Guest 1".into(), guest: true },
+            Beside { name: "Jos\u{e9}".into(), guest: false },
+        ]
+    }
+
+    /// More players than a console can seat is a refusal, before any of them
+    /// is read.
+    #[test]
+    fn a_console_cannot_name_more_players_than_the_ceiling() {
+        let mut w = Writer::open(MsgId::StillPlayingWith as u8);
+        w.bytes(&[1; TOKEN_LEN]).u8(MAX_BESIDE as u8 + 1);
+        for _ in 0..=MAX_BESIDE {
+            w.string("Guest", MAX_NAME).bool(true);
+        }
+        assert!(ClientMsg::decode(&w.finish().unwrap()).is_err());
+    }
+
+    /// The list comes off the open internet like everything else.
+    #[test]
+    fn every_truncation_and_corruption_of_a_player_list_is_handled() {
+        let full = ClientMsg::StillPlayingWith { token: [1; TOKEN_LEN], beside: two_beside() }
+            .encode()
+            .unwrap();
+        for n in 0..full.len() {
+            assert!(ClientMsg::decode(&full[..n]).is_err(), "{n} bytes");
+        }
+        for i in 0..full.len() {
+            let mut bad = full.clone();
+            bad[i] ^= 0xFF;
+            let _ = ClientMsg::decode(&bad);
+        }
+        let mut long = full;
+        long.push(0);
+        assert_eq!(ClientMsg::decode(&long), Err(WireError::Trailing));
     }
 
     fn linked_profile() -> SaveProfile {

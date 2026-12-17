@@ -15,7 +15,7 @@
 use std::net::SocketAddr;
 
 use alphacomputer::wire::msg::{
-    AccountSave, Candidate, CandidateKind, ClientMsg, SaveProfile, ServerMsg, SessionInfo,
+    AccountSave, Beside, Candidate, CandidateKind, ClientMsg, SaveProfile, ServerMsg, SessionInfo,
     SAVE_ID_LEN, TOKEN_LEN,
 };
 use alphacomputer::transfer::frame::{self, kind, Request, MAGIC, TRANSFER_PROTOCOL};
@@ -93,6 +93,16 @@ fn main() {
         ),
         ("kAcKeepalive", ClientMsg::Keepalive { token }),
         ("kAcStillPlaying", ClientMsg::StillPlaying { token }),
+        (
+            "kAcStillPlayingWith",
+            ClientMsg::StillPlayingWith {
+                token,
+                beside: vec![
+                    Beside { name: "Guest 1".into(), guest: true },
+                    Beside { name: "Anna".into(), guest: false },
+                ],
+            },
+        ),
         (
             "kAcHostSession",
             ClientMsg::HostSession {

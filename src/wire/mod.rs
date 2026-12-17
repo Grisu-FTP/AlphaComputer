@@ -36,8 +36,9 @@ pub use msg::{ClientMsg, ServerMsg, MsgId};
 /// `HelloPassword` (see `identity::port`): one namespace has more than one
 /// build now -- AlphaSwitch and AlphaSwitch² both send `switch:` -- and the
 /// identity cannot say which. 7 added `PunchNowGuest`: a host is told whose
-/// save the guest it is being introduced to plays.
-pub const PROTOCOL: u16 = 7;
+/// save the guest it is being introduced to plays. 8 added `StillPlayingWith`:
+/// a console with more than one player at it says who the others are.
+pub const PROTOCOL: u16 = 8;
 
 /// **The oldest protocol this server still reads.** Protocol 6 changed only
 /// the two `Hello`s, and only by appending a field, so a protocol-5 console is
@@ -48,7 +49,8 @@ pub const PROTOCOL: u16 = 7;
 /// still refuses a protocol-6 console at `Hello`, which is the rule.
 ///
 /// 7 changed no message at all: it added one, and only a login at
-/// [`GUEST_SAVES_SINCE`] is ever sent it.
+/// [`GUEST_SAVES_SINCE`] is ever sent it. 8 likewise only added one, which an
+/// older console never sends: its `StillPlaying` still means one player.
 ///
 /// Raise it together with `PROTOCOL` the next time any message *other* than
 /// the `Hello`s changes shape; a decoder that needs a login's version to read

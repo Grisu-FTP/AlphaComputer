@@ -60,6 +60,8 @@ pub struct Session {
 }
 
 impl Session {
+    /// **Consoles, not people.** It is what a session is full by: a place is a
+    /// link, and the players beside a console's first need none of their own.
     pub fn player_count(&self) -> u8 {
         // The host occupies a slot.
         (self.players.len() as u8).saturating_add(1)

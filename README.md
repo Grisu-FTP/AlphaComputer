@@ -146,6 +146,10 @@ player has ever played on, with the hours on each — including one they have si
 **keeps counting toward the total**. Taking an old console off your account is
 not un-playing its hours, and the total has to add up to the list above it.
 
+While a console is in a world, its player's profile also says so under **"Playing
+now"**, with whoever is playing beside them in split screen. Those names are kept
+in memory for as long as they play; only the player who is logged in gets hours.
+
 ## Documentation
 
 - [docs/identity.md](docs/identity.md) — why the friend code cannot be verified,

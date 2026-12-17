@@ -309,6 +309,8 @@ pub fn profile(
         ));
     }
 
+    out.push_str(&playing_now(&heading, consoles));
+
     out.push_str(&format!(
         "<h2>{}</h2>",
         if account.is_some() { "Consoles" } else { "Console" }
@@ -385,6 +387,38 @@ about itself. A console you have unlinked keeps the hours it played.</p>"#,
         hours = hours(seconds_played),
     ));
     out
+}
+
+/// **"Playing now"** -- the consoles that are in a world at this moment, the
+/// player signed in on each, and under them whoever plays beside them in split
+/// screen. Nothing at all when no console is, which is most of the time.
+///
+/// `player` is already escaped; it is the page's own heading.
+fn playing_now(player: &str, consoles: &[ConsoleRow]) -> String {
+    let mut rows = String::new();
+    for row in consoles {
+        let Some(beside) = &row.playing else { continue };
+        let platform = row.identity.platform_id.platform();
+        let port = port_of(platform, row.identity.last_port);
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{player}</td></tr>",
+            escape(port.console_label(platform)),
+        ));
+        for b in beside {
+            rows.push_str(&format!(
+                r#"<tr><td></td><td>{}{}</td></tr>"#,
+                escape(&b.name),
+                if b.guest { r#" <span class="tag">guest</span>"# } else { "" },
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return rows;
+    }
+    format!(
+        r#"<h2>Playing now</h2><div class="panel"><table>
+<tr><th>Console</th><th>Player</th></tr>{rows}</table></div>"#
+    )
 }
 
 /// **"Plays on"** &mdash; every console this player has ever played on, with the
@@ -551,6 +585,7 @@ pub fn message(title: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::msg::Beside;
 
     /// A Mii name is attacker-controlled and reaches this page directly.
     #[test]
@@ -593,10 +628,18 @@ mod tests {
             last_played: 0,
             still_linked: false,
         }];
-        let row = ConsoleRow { identity, stats: PlayStats::default(), ports: Vec::new() };
+        let row = ConsoleRow {
+            identity,
+            stats: PlayStats::default(),
+            ports: Vec::new(),
+            // A guest's name is typed by whoever holds the gamepad.
+            playing: Some(vec![Beside { name: "<b>Guest</b>".into(), guest: true }]),
+        };
         let html = profile(&name, None, &[row], &played_on);
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(html.contains("&lt;img src=x"));
+        assert!(!html.contains("<b>Guest"), "{html}");
+        assert!(html.contains("&lt;b&gt;Guest&lt;/b&gt;"), "{html}");
         // The "Plays on" list shows the same name again, so it gets its own
         // assertion rather than riding on the console table's.
         let (_, plays_on) = html.split_once("Plays on").expect("the section renders");
@@ -769,9 +812,11 @@ mod tests {
             identity,
             stats: PlayStats::default(),
             ports: vec![(Port::AlphaSwitch2, 5400), (Port::Other, 360)],
+            playing: None,
         };
         let html = profile(&name, None, &[row], &[]);
         assert!(!html.contains("Last port"), "{html}");
+        assert!(!html.contains("Playing now"), "in no world: {html}");
         assert!(html.contains("<details><summary>switch 2</summary></details>"), "{html}");
         let (_, ports) = html.split_once(r#"<tr class="ports"><td colspan="5">"#).unwrap();
         assert!(ports.contains(r#"<td class="tag">AlphaSwitch²</td><td class="num">1.5 h<"#), "{ports}");

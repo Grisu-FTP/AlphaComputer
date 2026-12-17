@@ -18,7 +18,7 @@ use alphacomputer::identity::platform_id::{
 use alphacomputer::identity::port::Port;
 use alphacomputer::relay::{Action, Side};
 use alphacomputer::rendezvous::server::Rendezvous;
-use alphacomputer::wire::msg::{ClientMsg, SaveProfile, ServerMsg, TOKEN_LEN};
+use alphacomputer::wire::msg::{Beside, ClientMsg, SaveProfile, ServerMsg, TOKEN_LEN};
 use alphacomputer::wire::{OLDEST_PROTOCOL, PROTOCOL};
 
 /// A console, as far as the server is concerned.
@@ -105,6 +105,34 @@ impl Console {
             ServerMsg::PlaytimeAck { credited_s, total_s } => (*credited_s, *total_s),
             other => panic!("expected PlaytimeAck, got {other:?}"),
         }
+    }
+
+    /// The same ping, with `names` playing on this console beside its player.
+    fn still_playing_with(
+        &self,
+        server: &mut Rendezvous,
+        names: &[&str],
+        now: Instant,
+    ) -> (u16, u32) {
+        let beside =
+            names.iter().map(|n| Beside { name: (*n).into(), guest: true }).collect();
+        let msg = ClientMsg::StillPlayingWith { token: self.token, beside }.encode().unwrap();
+        let out = server.handle(self.addr, &msg, now);
+        match &out[0].msg {
+            ServerMsg::PlaytimeAck { credited_s, total_s } => (*credited_s, *total_s),
+            other => panic!("expected PlaytimeAck, got {other:?}"),
+        }
+    }
+
+    /// What the session browser says is in the only open world, as
+    /// (players, max_players); `None` when nothing is listed.
+    fn browse(&self, server: &mut Rendezvous, now: Instant) -> Option<(u8, u8)> {
+        let msg = ClientMsg::ListSessions { token: self.token, game: None }.encode().unwrap();
+        let out = server.handle(self.addr, &msg, now);
+        let ServerMsg::SessionList { sessions } = &out[0].msg else {
+            panic!("expected SessionList, got {:?}", out[0].msg);
+        };
+        sessions.first().map(|s| (s.players, s.max_players))
     }
 
     /// The full Hello / Challenge / Auth / AuthOk exchange.
@@ -1506,4 +1534,100 @@ fn a_protocol_5_console_logs_in_under_its_consoles_default_port() {
     assert!(nx.log_in(&mut server, now).0);
     assert_eq!(db.identity(&ctr.identity).unwrap().unwrap().last_port, Some(Port::ThreeDAlpha));
     assert_eq!(db.identity(&nx.identity).unwrap().unwrap().last_port, Some(Port::AlphaSwitch));
+}
+
+/// Split screen: the browser counts everybody in a world, on the host's console
+/// and on one that joined, and forgets them when they stop.
+#[test]
+fn the_session_list_counts_the_players_beside_each_consoles_first() {
+    let now = Instant::now();
+    let mut server = server();
+    let mut host = Console::switch(1, "198.51.100.10:50000", "Grisu", 1);
+    let mut guest = Console::switch(2, "198.51.100.20:50000", "Steve", 2);
+    let mut viewer = Console::new(0x3333_3333, "198.51.100.30:50000", "Alex", 3);
+    for console in [&mut host, &mut guest, &mut viewer] {
+        console.log_in(&mut server, now);
+    }
+    introduce(&mut server, &host, &guest, now);
+    assert_eq!(viewer.browse(&mut server, now), Some((2, 4)));
+
+    host.still_playing_with(&mut server, &["Guest 1", "Guest 2"], now);
+    guest.still_playing_with(&mut server, &["Guest 1"], now);
+    assert_eq!(viewer.browse(&mut server, now), Some((5, 4)));
+
+    // Somebody in a world of their own is in nobody else's.
+    viewer.still_playing_with(&mut server, &["Guest 1"], now);
+    assert_eq!(guest.browse(&mut server, now), Some((5, 4)));
+
+    // The plain ping says that they have gone.
+    host.still_playing(&mut server, now);
+    assert_eq!(viewer.browse(&mut server, now), Some((3, 4)));
+}
+
+/// A place in a session is a link between two consoles. Guests need none, so a
+/// couch full of them must not shut the world to everybody else.
+#[test]
+fn guests_do_not_fill_a_session() {
+    let now = Instant::now();
+    let mut server = server();
+    let mut host = Console::switch(1, "198.51.100.10:50000", "Grisu", 1);
+    let mut first = Console::switch(2, "198.51.100.20:50000", "Steve", 2);
+    let mut second = Console::switch(3, "198.51.100.30:50000", "Alex", 3);
+    for console in [&mut host, &mut first, &mut second] {
+        console.log_in(&mut server, now);
+    }
+    introduce(&mut server, &host, &first, now);
+    host.still_playing_with(&mut server, &["Guest 1", "Guest 2", "Guest 3"], now);
+    let join = ClientMsg::JoinRequest {
+        token: second.token,
+        join_code: None,
+        session_id: 1,
+        local_addr: None,
+    };
+    let out = server.handle(second.addr, &join.encode().unwrap(), now);
+    assert!(matches!(out[0].msg, ServerMsg::PunchNow { .. }), "{:?}", out[0].msg);
+}
+
+/// Four players at one console are one login, and buy that login no more
+/// seconds than it would have had alone.
+#[test]
+fn guests_are_credited_no_playtime() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let mut server = server();
+    let mut console = Console::switch(1, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+    assert_eq!(console.still_playing_with(&mut server, &["Guest 1", "Guest 2"], now), (0, 0));
+    let later = now + Duration::from_secs(8);
+    assert_eq!(console.still_playing_with(&mut server, &["Guest 1", "Guest 2"], later), (8, 8));
+    // Going between the two messages is one stretch of play.
+    assert_eq!(console.still_playing(&mut server, later + Duration::from_secs(5)), (5, 13));
+}
+
+/// Who is beside a player is true for as long as the console keeps saying so.
+#[test]
+fn a_console_that_stops_playing_has_nobody_beside_it() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let mut server = server();
+    let mut console = Console::switch(1, "198.51.100.10:50000", "Grisu", 1);
+    console.log_in(&mut server, now);
+    assert_eq!(server.playing_with(&console.identity), None);
+    console.still_playing_with(&mut server, &["Guest 1"], now);
+    assert_eq!(server.playing_with(&console.identity).map(<[_]>::len), Some(1));
+
+    // Back in the menu: still reachable, no longer in a world.
+    let later = now + Duration::from_secs(40);
+    let alive = ClientMsg::Keepalive { token: console.token }.encode().unwrap();
+    server.handle(console.addr, &alive, later);
+    server.sweep(later);
+    assert_eq!(server.peer_count(), 1);
+    assert_eq!(server.playing_with(&console.identity), None);
+
+    // And a fresh login starts with nobody.
+    console.still_playing_with(&mut server, &["Guest 1"], later);
+    console.log_in(&mut server, later);
+    assert_eq!(server.playing_with(&console.identity), None);
 }

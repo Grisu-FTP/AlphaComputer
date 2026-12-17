@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rand::RngCore;
 
 use crate::db::{Db, StatColumn};
-use crate::directory::{Directory, DirectoryError};
+use crate::directory::{Directory, DirectoryError, Session};
 use crate::identity::account::{resolve_display_name, Identity};
 use crate::identity::auth::{AuthError, Challenge, Outcome, PublicKey};
 use crate::identity::platform_id::{Platform, PlatformId};
@@ -20,7 +20,7 @@ use crate::identity::port::Port;
 use crate::relay::Relay;
 use crate::rendezvous::punch::{candidates_for, Attempt, PunchState, Side, PUNCH_WINDOW};
 use crate::web::linkcode;
-use crate::wire::msg::{ClientMsg, ServerMsg, TOKEN_LEN};
+use crate::wire::msg::{Beside, ClientMsg, ServerMsg, TOKEN_LEN};
 use crate::wire::{WireError, GUEST_SAVES_SINCE, MAGIC};
 
 /// A console that has not been heard from in this long is forgotten.
@@ -63,6 +63,9 @@ pub struct Peer {
     /// stretches. **The only clock playtime is measured against** -- it is this
     /// server's, so nothing a console sends can move it.
     pub last_play_ping: Option<Instant>,
+    /// Who plays on this console beside its first player, as of its last ping.
+    /// Only while `last_play_ping` is set, and never written down.
+    pub beside: Vec<Beside>,
     /// Whole seconds credited but not yet written. See [`PLAYTIME_FLUSH`].
     pub owed_seconds: u32,
     /// The player's lifetime seconds, read once at login and carried forward,
@@ -139,6 +142,32 @@ impl Rendezvous {
         self.peers.get(token).map(|p| p.identity.clone())
     }
 
+    /// Who is playing beside `identity`'s player at this moment; empty when
+    /// they play alone, and `None` when that console is in no world. For its
+    /// owner's own profile page.
+    pub fn playing_with(&self, identity: &PlatformId) -> Option<&[Beside]> {
+        self.peers
+            .values()
+            .find(|p| p.identity == *identity && p.last_play_ping.is_some())
+            .map(|p| p.beside.as_slice())
+    }
+
+    /// Everybody in a session: its consoles, and whoever plays beside the
+    /// first player of each. **A console's guests are in one session only**: the
+    /// one it hosts, or else the one it joined last.
+    fn people_in(&self, session: &Session) -> u8 {
+        let beside: usize = self
+            .peers
+            .values()
+            .filter(|p| match self.directory.by_host(&p.identity) {
+                Some(hosted) => hosted.id == session.id,
+                None => p.joined == Some(session.id),
+            })
+            .map(|p| p.beside.len())
+            .sum();
+        session.player_count().saturating_add(beside.min(u8::MAX as usize) as u8)
+    }
+
     fn peer(&self, token: &[u8; TOKEN_LEN]) -> Option<&Peer> {
         self.peers.get(token)
     }
@@ -197,7 +226,12 @@ impl Rendezvous {
                 self.on_hello_password(from, protocol, &handle, &password, port.as_deref(), now)
             }
             ClientMsg::Keepalive { token } => self.on_keepalive(from, &token, now),
-            ClientMsg::StillPlaying { token } => self.on_still_playing(from, &token, now),
+            ClientMsg::StillPlaying { token } => {
+                self.on_still_playing(from, &token, Vec::new(), now)
+            }
+            ClientMsg::StillPlayingWith { token, beside } => {
+                self.on_still_playing(from, &token, beside, now)
+            }
             ClientMsg::HostSession {
                 token, world_name, game, max_players, locked, local_addr,
             } => self.on_host(from, &token, world_name, game, max_players, locked, local_addr, now),
@@ -484,6 +518,7 @@ impl Rendezvous {
                 last_seen: now,
                 joined: None,
                 last_play_ping: None,
+                beside: Vec::new(),
                 owed_seconds: 0,
                 total_seconds,
             },
@@ -553,10 +588,14 @@ impl Rendezvous {
     ///
     /// The first ping of a stretch is worth zero. There is no earlier mark to
     /// measure from, and inventing one would be inventing playtime.
+    ///
+    /// `beside` buys nothing either: four players at one console are credited
+    /// the seconds of the one who is logged in.
     fn on_still_playing(
         &mut self,
         from: SocketAddr,
         token: &[u8; TOKEN_LEN],
+        beside: Vec<Beside>,
         now: Instant,
     ) -> Vec<Outgoing> {
         let identity = match self.touch(from, token, now) {
@@ -566,6 +605,7 @@ impl Rendezvous {
         let Some(peer) = self.peers.get_mut(token) else {
             return Vec::new();
         };
+        peer.beside = beside;
         let (credited, mark) = match peer.last_play_ping {
             Some(previous) => {
                 let elapsed = now.saturating_duration_since(previous);
@@ -683,7 +723,7 @@ impl Rendezvous {
                 host_name: s.host_name.clone(),
                 world_name: s.world_name.clone(),
                 game: s.game.clone(),
-                players: s.player_count(),
+                players: self.people_in(s),
                 max_players: s.max_players,
                 locked: s.locked,
             })
@@ -1005,6 +1045,7 @@ impl Rendezvous {
                 .is_some_and(|at| now.duration_since(at) > PLAYTIME_MAX_STEP);
             if gone || stopped {
                 peer.last_play_ping = None;
+                peer.beside.clear();
                 let owed = std::mem::take(&mut peer.owed_seconds);
                 if owed > 0 {
                     stale.push((peer.identity.clone(), peer.port, owed));

@@ -16,6 +16,7 @@ use crate::identity::auth::PublicKey;
 use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
 use crate::identity::port::Port;
+use crate::wire::msg::Beside;
 use crate::wire::msg::{AccountSave, SaveId, SaveProfile};
 
 /// One schema version. **Never edit a migration that has shipped** -- add
@@ -1017,6 +1018,10 @@ pub struct ConsoleRow {
     pub identity: Identity,
     pub stats: PlayStats,
     pub ports: Vec<(Port, i64)>,
+    /// Who plays beside its first player right now, and `None` while it is in
+    /// no world. **Never from the database**: the control plane knows it and
+    /// forgets it, see `Rendezvous::playing_with`.
+    pub playing: Option<Vec<Beside>>,
 }
 
 /// One console an account has played on, as the profile's "Plays on" list

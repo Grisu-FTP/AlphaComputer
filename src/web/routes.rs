@@ -331,7 +331,13 @@ fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<ConsoleRow> {
                 .db
                 .playtime_by_port_for(&identity.platform_id)
                 .unwrap_or_default();
-            ConsoleRow { identity, stats, ports }
+            let playing = state
+                .rendezvous
+                .lock()
+                .expect("rendezvous mutex poisoned")
+                .playing_with(&identity.platform_id)
+                .map(<[_]>::to_vec);
+            ConsoleRow { identity, stats, ports, playing }
         })
         .collect()
 }
