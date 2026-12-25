@@ -16,6 +16,12 @@ Sharing a world is a separate TCP port with its own format — see
 - **Nothing without the magic gets a reply**, including datagrams too short to
   have held it. Otherwise four bytes of junk would buy an attacker an error
   message aimed at a spoofed source.
+- **An address nobody has proved is theirs is never sent more than came from
+  it.** The magic is public, so the rule above stops scanners and not a person.
+  Until a login, an error's reason is cut to fit the datagram that earned it, and
+  not sent at all where that leaves no room for a word.
+- **The session list is cut to the datagram**: as many sessions as fit, newest
+  first, at most 16.
 - Trailing bytes are refused — sender and decoder disagreeing about a shape is
   worth catching, not ignoring.
 - The protocol is checked at `Hello` **before any later field is interpreted**,
@@ -116,7 +122,8 @@ A desktop build has no console secret to stake a key against, so it does not
 send `Hello` at all — it sends **`HelloPassword`**, straight through to
 `AuthOk` or `AuthFail` in one round trip, with no `Challenge` in between and
 no `public_key`. `handle` and `password` are what a player would type on the
-website's sign-in form, and the server checks them the same way — the same
+website's sign-in form (a `Hello` naming a `pc:` identity is refused: a key would
+be a way past the password), and the server checks them the same way — the same
 `verify_password_login` a wrong guess costs the same Argon2 verification
 whether or not the username exists.
 
@@ -140,9 +147,16 @@ S -> C  0x13 PlaytimeAck     u16 credited_s, u32 total_s
 C -> S  0x14 StillPlayingWith [16] token, u8 count, [string name, bool guest; count]
 ```
 
-Every 10 s. Two jobs: holding the NAT mapping open, and re-learning the address
-when it rebinds. `token` is the session, not the address — which is what lets a
+Every 10 s. Two jobs: holding the NAT mapping open, and re-learning the port
+when it rebinds. `token` is the session, not the port — which is what lets a
 3DS close its lid and come back on a new mapping.
+
+**A token follows a console to another port and never to another address.** A
+source address is whatever the sender writes in the datagram, so a token used
+from a new one is answered with `AuthFail`, exactly as an expired one is. The
+consoles answer that by logging in again, which proves the new address: the
+`Challenge` is sent there. The session a console hosts, its place as a guest and
+its end of a relay carry over.
 
 ## Playtime
 
@@ -228,6 +242,13 @@ S -> C  0x2E PunchNowGuest   PunchNow's fields, then
 C -> S  0x28 PunchResult     [16] token, u64 id, bool connected
 S -> C  0x29 RelayAllocated  u64 id, addr relay, [16] token
 ```
+
+**`CloseSession` is for guests too**: a host closes its world with it and a guest
+gives its place back. So does joining another world, or a login that times out.
+
+`PunchResult` counts only from the host and from the guest that was introduced.
+A host does not say which guest it means, so while two are trying at once its
+word is not used and each guest's own is.
 
 `PunchNow` goes to **both** consoles from one `JoinRequest`, with the same
 `punch_token`. See [nat-traversal.md](nat-traversal.md).

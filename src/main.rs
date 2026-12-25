@@ -18,10 +18,10 @@ use tokio::net::UdpSocket;
 use alphacomputer::config::Config;
 use alphacomputer::db::Db;
 use alphacomputer::relay::Action;
+use alphacomputer::rendezvous::control::{self, send_all};
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::transfer::{self, Limits, Service, Store};
 use alphacomputer::web::routes::{router, WebState};
-use alphacomputer::wire::MAX_DATAGRAM;
 
 /// Relayed payloads are larger than control messages.
 const RELAY_BUFFER: usize = 2048;
@@ -73,9 +73,10 @@ async fn main() -> Result<()> {
     );
     tracing::info!(addr = %config.relay_addr, "relay listening");
 
-    let control_task = tokio::spawn(control_loop(
+    let control_task = tokio::spawn(control::serve(
         Arc::clone(&control),
         Arc::clone(&rendezvous),
+        Arc::clone(&db),
     ));
     let relay_task = tokio::spawn(relay_loop(
         Arc::clone(&relay_socket),
@@ -88,6 +89,7 @@ async fn main() -> Result<()> {
                 max_transfers: config.max_transfers,
                 max_bytes: config.max_transfer_bytes,
                 max_downloads: config.max_downloads_per_transfer,
+                max_per_address: config.max_transfers_per_address,
             },
         )?;
         let service = Arc::new(Service {
@@ -147,42 +149,6 @@ async fn main() -> Result<()> {
         task.abort();
     }
     Ok(())
-}
-
-async fn control_loop(socket: Arc<UdpSocket>, rendezvous: Arc<Mutex<Rendezvous>>) {
-    let mut buf = vec![0u8; MAX_DATAGRAM];
-    loop {
-        let (len, from) = match socket.recv_from(&mut buf).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::warn!(error = %e, "control recv");
-                continue;
-            }
-        };
-        // The lock is held for the decode and the state update, never across an
-        // await -- the handler is synchronous precisely so that stays true.
-        let replies = {
-            let mut r = rendezvous.lock().expect("rendezvous mutex poisoned");
-            r.handle(from, &buf[..len], Instant::now())
-        };
-        send_all(&socket, replies).await;
-    }
-}
-
-async fn send_all(
-    socket: &UdpSocket,
-    replies: Vec<alphacomputer::rendezvous::server::Outgoing>,
-) {
-    for out in replies {
-        match out.msg.encode() {
-            Ok(bytes) => {
-                if let Err(e) = socket.send_to(&bytes, out.to).await {
-                    tracing::debug!(error = %e, to = %out.to, "control send");
-                }
-            }
-            Err(e) => tracing::error!(error = %e, "encoding a reply"),
-        }
-    }
 }
 
 /// The hot path. **Nothing here parses the payload** -- it looks up a token,

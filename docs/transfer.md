@@ -166,10 +166,13 @@ the end of a world is not cut off because the host closed their 3DS.
 | `max_transfers` | 32 | worlds shared at once; with the next, the disk budget |
 | `max_transfer_bytes` | 256 MiB | the largest compressed world |
 | `max_downloads_per_transfer` | 8 | concurrent downloads of one world |
+| `max_transfers_per_address` | 4 | worlds shared at once from one address (an IPv6 /64) |
 
-Connections past `max_transfers × (max_downloads_per_transfer + 1)` are closed
-on accept. A connection that does not send its request within 10 s is closed; a
-download whose console stops reading for 30 s is dropped.
+**Connections are counted apart until they have shown a login**: 256 of them, 8
+from one address, 10 s each for the whole request. A socket costs nothing to open,
+so ones that say nothing must not use up the room of ones that have logged in.
+Those get `max_transfers × (max_downloads_per_transfer + 1)`. A download whose
+console stops reading for 30 s is dropped.
 
 ## What is not defended
 
@@ -177,8 +180,8 @@ download whose console stops reading for 30 s is dropped.
   31⁶ is about 887 million, and there is no throttle on wrong guesses. Anyone
   logged in who guesses a live code gets that world.
 - **It is file hosting for anyone with a login**, and a login is a fresh key
-  pair away. The bounds are the size cap, one share per console, and the share
-  ending with the login. There is no content check, and there cannot be one
+  pair away. The bounds are the size cap, one share per console, four per
+  address, and the share ending with the login. There is no content check, and there cannot be one
   without opening the file, which this server does not do.
 - **Nothing is encrypted.** The token and the world cross the network in the
   clear, like the rest of the console protocol.

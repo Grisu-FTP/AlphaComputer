@@ -223,7 +223,9 @@ impl Directory {
         if session.locked && !by_code {
             return Err(DirectoryError::Locked);
         }
-        if session.is_full() {
+        // Its own place is not somebody else's: a guest whose link dropped
+        // joins again, and in a full session it is one of those filling it.
+        if session.is_full() && !session.players.contains(joiner) {
             return Err(DirectoryError::Full);
         }
         Ok(session)
@@ -243,6 +245,7 @@ impl Directory {
         Ok(())
     }
 
+    /// Gives a guest's place back.
     pub fn remove_player(&mut self, id: u64, player: &PlatformId) {
         if let Some(session) = self.sessions.get_mut(&id) {
             session.players.retain(|p| p != player);

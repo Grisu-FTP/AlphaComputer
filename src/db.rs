@@ -61,10 +61,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: include_str!("../migrations/0008_save_ids.sql"),
     },
+    Migration {
+        version: 9,
+        sql: include_str!("../migrations/0009_pc_has_no_key.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 
 /// Applies whatever is missing.
 ///
@@ -210,6 +214,13 @@ impl Db {
         // cannot run inside the transaction a migration is applied in.
         conn.pragma_update(None, "journal_mode", "WAL")
             .context("enabling WAL")?;
+        // **A commit does not wait for the disk.** A login is several, made
+        // while the control plane is locked, so at `FULL` anybody with a key
+        // generator could hold every console up on this machine's fsyncs. In
+        // WAL mode this cannot corrupt the file; a power cut may lose the last
+        // moments of it, which is a login that is made again.
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .context("relaxing fsync")?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .context("enabling foreign keys")?;
         migrate(&conn).context("applying the schema")?;
@@ -269,7 +280,7 @@ impl Db {
     /// `public_key IS NOT NULL` keeps a `pc` row (no key, ever) out of reach.
     /// Returns whether a row changed. Browser sessions signed in *by this
     /// console* are deleted with it; the playtime and stats stay.
-        pub fn rebind_key(&self, id: &PlatformId, key: &PublicKey) -> Result<bool> {
+    pub fn rebind_key(&self, id: &PlatformId, key: &PublicKey) -> Result<bool> {
         self.with(|conn| {
             let changed = conn.execute(
                 "UPDATE identity SET public_key = ?3, account_id = NULL
@@ -277,11 +288,7 @@ impl Db {
                 params![id.platform().tag(), id.id(), key.as_bytes().as_slice()],
             )?;
             if changed == 1 {
-                conn.execute(
-                    "DELETE FROM web_session
-                     WHERE account_id IS NULL AND platform = ?1 AND platform_id = ?2",
-                    params![id.platform().tag(), id.id()],
-                )?;
+                end_console_sessions(conn, id)?;
                 conn.execute(
                     "DELETE FROM link_code WHERE platform = ?1 AND platform_id = ?2",
                     params![id.platform().tag(), id.id()],
@@ -361,6 +368,9 @@ impl Db {
     /// staking a key of its own. `account_id` is always set to the account
     /// that just signed in; a `pc:` row can never point at any other one, so
     /// there is no separate link step the way a console has.
+    ///
+    /// **It clears the key too.** Nothing stakes one for a `pc` row any more,
+    /// and a row that had one would let its holder in without the password.
     pub fn record_password_login(
         &self,
         id: &PlatformId,
@@ -376,7 +386,8 @@ impl Db {
             )?;
             if existed {
                 conn.execute(
-                    "UPDATE identity SET last_seen = ?3, account_id = ?4, last_port = ?5
+                    "UPDATE identity SET last_seen = ?3, account_id = ?4, last_port = ?5,
+                       public_key = NULL
                      WHERE platform = ?1 AND platform_id = ?2",
                     params![id.platform().tag(), id.id(), now, account.0, port.tag()],
                 )?;
@@ -588,13 +599,20 @@ impl Db {
         })
     }
 
+    /// Takes a console off an account, **and signs out every browser that
+    /// console signed in**. A console is unlinked before it is sold, and a
+    /// cookie follows the console: left alone, the seller's would open the
+    /// buyer's account the day they linked it.
     pub fn unlink_identity(&self, id: &PlatformId, account: AccountId) -> Result<()> {
         self.with(|conn| {
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE identity SET account_id = NULL
                  WHERE platform = ?1 AND platform_id = ?2 AND account_id = ?3",
                 params![id.platform().tag(), id.id(), account.0],
             )?;
+            if changed == 1 {
+                end_console_sessions(conn, id)?;
+            }
             Ok(())
         })
     }
@@ -1098,6 +1116,15 @@ fn touch_account_console(
     Ok(())
 }
 
+/// Signs out every browser that signed in with a code from this console.
+fn end_console_sessions(conn: &Connection, id: &PlatformId) -> Result<()> {
+    conn.execute(
+        "DELETE FROM web_session WHERE platform = ?1 AND platform_id = ?2",
+        params![id.platform().tag(), id.id()],
+    )?;
+    Ok(())
+}
+
 fn count_linked(conn: &Connection, account: AccountId) -> Result<usize> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM identity WHERE account_id = ?1",
@@ -1289,6 +1316,30 @@ mod tests {
                 (Platform::Nx, Port::AlphaSwitch2, 60),
             ]
         );
+    }
+
+    /// A key on a `pc` row is a way past its password, so an upgrade must not
+    /// leave one behind. A console's is its identity, and stays.
+    #[test]
+    fn upgrading_takes_the_keys_off_desktop_identities_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version <= 8) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 8").unwrap();
+        let pc = PlatformId::new(Platform::Pc, "victim").unwrap();
+        for who in [&pc, &id(1)] {
+            conn.execute(
+                "INSERT INTO identity
+                   (platform, platform_id, public_key, claimed_at, last_seen, save_id)
+                 VALUES (?1, ?2, ?3, 0, 0, randomblob(16))",
+                params![who.platform().tag(), who.id(), key(1).as_bytes().as_slice()],
+            )
+            .unwrap();
+        }
+        let db = Db::from_connection(conn).unwrap();
+        assert_eq!(db.bound_key(&pc).unwrap(), None);
+        assert_eq!(db.bound_key(&id(1)).unwrap(), Some(key(1)));
     }
 
     /// Consoles and accounts from before save ids each get one of their own:

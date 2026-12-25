@@ -5,6 +5,7 @@
 //! creating or deleting one file -- the same trade `Db` makes with SQLite.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,7 @@ pub struct Limits {
     pub max_transfers: usize,
     pub max_bytes: u64,
     pub max_downloads: usize,
+    pub max_per_address: usize,
 }
 
 /// How far an upload has got. Downloads watch this.
@@ -66,6 +68,9 @@ pub struct Transfer {
     pub world_name: String,
     pub owner: PlatformId,
     owner_token: [u8; TOKEN_LEN],
+    /// Where it was uploaded from, which is what a person has fewer of than
+    /// logins.
+    source: IpAddr,
     pub path: PathBuf,
     progress: watch::Sender<Progress>,
     downloads: AtomicUsize,
@@ -222,8 +227,10 @@ impl Store {
         &self,
         owner_token: [u8; TOKEN_LEN],
         owner: PlatformId,
+        source: IpAddr,
         world_name: &str,
     ) -> Result<Arc<Transfer>, String> {
+        let source = network_of(source);
         let mut map = self.lock();
         let previous: Vec<String> = map
             .values()
@@ -237,6 +244,10 @@ impl Store {
         }
         if map.len() >= self.limits.max_transfers {
             return Err("this server is sharing as many worlds as it can; try again later".into());
+        }
+
+        if map.values().filter(|t| t.source == source).count() >= self.limits.max_per_address {
+            return Err("too many worlds are being shared from your network".into());
         }
 
         let code = unique_code(&map);
@@ -255,6 +266,7 @@ impl Store {
             world_name: world_name.into(),
             owner,
             owner_token,
+            source,
             path,
             progress,
             downloads: AtomicUsize::new(0),
@@ -364,6 +376,17 @@ fn finish_ending(transfer: &Transfer, reason: &str) {
     tracing::info!(code = %transfer.code, reason, "a shared world ended");
 }
 
+/// What counts as one address. **An IPv6 customer is given a /64 at least**, so
+/// counting single ones would count nothing.
+pub(super) fn network_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            IpAddr::V6(std::net::Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)))
+        }
+        v4 => v4,
+    }
+}
+
 fn is_ours(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some(EXTENSION)
         && path
@@ -391,12 +414,14 @@ mod tests {
     use super::*;
     use crate::identity::platform_id::{friend_code_for, Platform};
 
+    const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
+
     fn who(n: u32) -> PlatformId {
         PlatformId::new(Platform::Ctr, &format!("{:012}", friend_code_for(n))).unwrap()
     }
 
     fn limits() -> Limits {
-        Limits { max_transfers: 2, max_bytes: 1024, max_downloads: 2 }
+        Limits { max_transfers: 2, max_bytes: 1024, max_downloads: 2, max_per_address: 2 }
     }
 
     struct Dir(PathBuf);
@@ -433,8 +458,8 @@ mod tests {
     fn a_second_share_by_the_same_console_ends_the_first() {
         let dir = Dir::new();
         let store = Store::open(&dir.0, limits()).unwrap();
-        let first = store.begin([1; 16], who(1), "A").unwrap();
-        let second = store.begin([1; 16], who(1), "B").unwrap();
+        let first = store.begin([1; 16], who(1), HERE, "A").unwrap();
+        let second = store.begin([1; 16], who(1), HERE, "B").unwrap();
         assert!(first.progress().ended.is_some());
         assert!(!first.path.exists());
         assert!(store.find(&first.code).is_none());
@@ -446,16 +471,16 @@ mod tests {
     fn the_store_refuses_past_its_limit_rather_than_growing() {
         let dir = Dir::new();
         let store = Store::open(&dir.0, limits()).unwrap();
-        store.begin([1; 16], who(1), "A").unwrap();
-        store.begin([2; 16], who(2), "B").unwrap();
-        assert!(store.begin([3; 16], who(3), "C").is_err());
+        store.begin([1; 16], who(1), HERE, "A").unwrap();
+        store.begin([2; 16], who(2), HERE, "B").unwrap();
+        assert!(store.begin([3; 16], who(3), HERE, "C").is_err());
     }
 
     #[test]
     fn download_slots_are_bounded_and_given_back() {
         let dir = Dir::new();
         let store = Store::open(&dir.0, limits()).unwrap();
-        let t = store.begin([1; 16], who(1), "A").unwrap();
+        let t = store.begin([1; 16], who(1), HERE, "A").unwrap();
         let a = t.try_download(2).unwrap();
         let _b = t.try_download(2).unwrap();
         assert!(t.try_download(2).is_none());
@@ -467,8 +492,8 @@ mod tests {
     fn ending_by_token_takes_only_that_logins_share() {
         let dir = Dir::new();
         let store = Store::open(&dir.0, limits()).unwrap();
-        let mine = store.begin([1; 16], who(1), "A").unwrap();
-        let theirs = store.begin([2; 16], who(2), "B").unwrap();
+        let mine = store.begin([1; 16], who(1), HERE, "A").unwrap();
+        let theirs = store.begin([2; 16], who(2), HERE, "B").unwrap();
         assert!(store.end_owned_by(&[1; 16], "stopped"));
         assert!(!store.end_owned_by(&[1; 16], "stopped"), "idempotent");
         assert_eq!(mine.progress().ended.as_deref(), Some("stopped"));
@@ -477,7 +502,7 @@ mod tests {
     }
 
     fn complete(store: &Store, token: u8, n: u32) -> Arc<Transfer> {
-        let t = store.begin([token; 16], who(n), "A").unwrap();
+        let t = store.begin([token; 16], who(n), HERE, "A").unwrap();
         t.complete();
         t
     }
@@ -500,7 +525,7 @@ mod tests {
         let dir = Dir::new();
         let store = Store::open(&dir.0, limits()).unwrap();
         let idle = complete(&store, 1, 1);
-        let unfinished = store.begin([2; 16], who(2), "B").unwrap();
+        let unfinished = store.begin([2; 16], who(2), HERE, "B").unwrap();
         let _slot = unfinished.try_download(2).unwrap();
         store.owner_left(&[1; 16], Instant::now());
         store.owner_left(&[2; 16], Instant::now());
@@ -573,5 +598,22 @@ mod tests {
             t.record_sent(t0 + Duration::from_millis(ms), 1);
         }
         assert!(t.delivered.lock().unwrap().len() <= LINGER_WINDOW.as_secs() as usize + 1);
+    }
+
+    /// Logins are free and addresses are not, so it is addresses that are
+    /// counted -- by the /64 where a customer has that many.
+    #[test]
+    fn one_address_cannot_hold_every_share() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, Limits { max_transfers: 8, ..limits() }).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for n in 1..=2u8 {
+            store.begin([n; 16], who(n.into()), ip(&format!("2001:db8::{n}")), "W").unwrap();
+        }
+        assert!(store.begin([3; 16], who(3), ip("2001:db8::3"), "W").is_err());
+        store.begin([4; 16], who(4), ip("2001:db8:0:1::1"), "W").unwrap();
+        store.begin([5; 16], who(5), HERE, "W").unwrap();
+        // Replacing its own does not count twice.
+        store.begin([2; 16], who(2), ip("2001:db8::2"), "W").unwrap();
     }
 }

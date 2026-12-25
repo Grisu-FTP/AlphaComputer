@@ -13,6 +13,8 @@
 //! types it, and it exists so a request cannot hand Argon2 an unbounded amount
 //! of data to hash.
 
+use tokio::sync::{Semaphore, SemaphorePermit};
+
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 
@@ -110,6 +112,64 @@ pub fn verify_dummy(password: &str) {
         hash("a password that is not any account's").unwrap_or_default()
     });
     let _ = verify(password, dummy);
+}
+
+/// How many passwords one [`Gate`] checks at a time, and how many may be there
+/// at all, waiting included. A check is some 20 ms and 19 MiB, so the last in
+/// line waits a few tenths of a second: less than a console's retry.
+const CHECKED_AT_ONCE: usize = 2;
+const IN_LINE: usize = 32;
+
+/// **Where Argon2 runs, and the only place it may.** It is slow on purpose, so
+/// anybody who can ask for it can ask for all of it: it stays off the threads
+/// that serve everything else, away from every lock, and at a rate that leaves
+/// the machine to the players however many are asking.
+pub struct Gate {
+    line: Semaphore,
+    turn: Semaphore,
+}
+
+/// One each, so a flood of forged logins on the console port does not also shut
+/// the website's form.
+pub static CONSOLES: Gate = Gate::new();
+pub static WEBSITE: Gate = Gate::new();
+
+/// A place in a [`Gate`]'s line.
+pub struct Place {
+    gate: &'static Gate,
+    held: SemaphorePermit<'static>,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Self { line: Semaphore::const_new(IN_LINE), turn: Semaphore::const_new(CHECKED_AT_ONCE) }
+    }
+
+    /// `None` when the line is full. The caller turns the login away.
+    pub fn enter(&'static self) -> Option<Place> {
+        self.line.try_acquire().ok().map(|held| Place { gate: self, held })
+    }
+}
+
+impl Place {
+    /// Waits for its turn, then runs `work` on a blocking thread. `None` only
+    /// if it panicked.
+    pub async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let turn = self.gate.turn.acquire().await.ok()?;
+        let held = self.held;
+        tokio::task::spawn_blocking(move || {
+            // **Held by the work, not by whoever waits for it.** A browser that
+            // hangs up cancels the wait and not the hash, and would otherwise
+            // free the turn for another one.
+            let _held = (turn, held);
+            work()
+        })
+        .await
+        .ok()
+    }
 }
 
 /// Email is optional everywhere and nothing is sent yet, so this checks shape

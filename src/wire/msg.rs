@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use super::codec::{Reader, WireError, Writer};
-use super::{OLDEST_PROTOCOL, PORT_SINCE, PROTOCOL};
+use super::{MAX_DATAGRAM, OLDEST_PROTOCOL, PORT_SINCE, PROTOCOL};
 
 pub const MAX_NAME: usize = 32;
 pub const MAX_ID: usize = 64;
@@ -200,6 +200,17 @@ pub struct SessionInfo {
     pub players: u8,
     pub max_players: u8,
     pub locked: bool,
+}
+
+fn write_session(w: &mut Writer, s: &SessionInfo) {
+    w.u64(s.id)
+        .string(&s.join_code, JOIN_CODE_LEN)
+        .string(&s.host_name, MAX_NAME)
+        .string(&s.world_name, MAX_NAME)
+        .string(&s.game, MAX_NAME)
+        .u8(s.players)
+        .u8(s.max_players)
+        .bool(s.locked);
 }
 
 /// Somebody playing on a console beside its first player, in split screen.
@@ -628,18 +639,22 @@ impl ServerMsg {
             }
             ServerMsg::SessionList { sessions } => {
                 let mut w = Writer::open(MsgId::SessionList as u8);
-                let shown = sessions.len().min(MAX_SESSIONS);
-                w.u8(shown as u8);
-                for s in &sessions[..shown] {
-                    w.u64(s.id)
-                        .string(&s.join_code, JOIN_CODE_LEN)
-                        .string(&s.host_name, MAX_NAME)
-                        .string(&s.world_name, MAX_NAME)
-                        .string(&s.game, MAX_NAME)
-                        .u8(s.players)
-                        .u8(s.max_players)
-                        .bool(s.locked);
+                // **As many as fit.** Sixteen sessions with long names are more
+                // than a datagram, and a list that does not encode is a list
+                // nobody gets.
+                let mut rows = Writer::new();
+                let mut shown = 0u8;
+                for s in sessions.iter().take(MAX_SESSIONS) {
+                    let mut row = Writer::new();
+                    write_session(&mut row, s);
+                    let row = row.finish()?;
+                    if w.len() + 1 + rows.len() + row.len() > MAX_DATAGRAM {
+                        break;
+                    }
+                    rows.bytes(&row);
+                    shown += 1;
                 }
+                w.u8(shown).bytes(&rows.finish()?);
                 w
             }
             ServerMsg::PunchNow {

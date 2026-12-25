@@ -42,6 +42,10 @@ pub struct Config {
     pub max_transfer_bytes: u64,
     /// How many consoles may download one world at the same time.
     pub max_downloads_per_transfer: usize,
+    /// How many worlds may be shared from one address at the same time. **What
+    /// keeps one person from holding every share**: a login costs a key pair,
+    /// an address does not come so easily.
+    pub max_transfers_per_address: usize,
 }
 
 impl Default for Config {
@@ -61,6 +65,7 @@ impl Default for Config {
             max_transfers: 32,
             max_transfer_bytes: 256 << 20,
             max_downloads_per_transfer: 8,
+            max_transfers_per_address: 4,
         }
     }
 }

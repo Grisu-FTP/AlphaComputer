@@ -34,9 +34,10 @@ out to the internet and back; many home routers will not hairpin that traffic at
 all, so the reflexive address can simply fail where the local one always works.
 
 The local address is reported by the console and is therefore attacker-controlled,
-so `is_plausible_local` refuses loopback, unspecified, multicast, broadcast,
-documentation ranges and port 0. A private address is exactly what we want here —
-it is only ever tried by a peer on the same network, where it is harmless.
+so `is_plausible_local` takes only private, link-local and carrier-shared
+(`100.64/10`) addresses. One of those is only ever tried by a peer on the same
+network, where it is harmless; a public one would have every console introduced
+to this one fire at whoever it names.
 
 ### 3. The relay — for the connections that cannot be made
 
@@ -60,9 +61,19 @@ Because it costs real bandwidth, every allocation carries:
 | Concurrent allocations | 64 | The bandwidth dial. `relay_enabled = false` turns it off entirely. |
 
 The token is the only credential — 16 random bytes, handed to exactly two
-consoles, invalidated on release. The sender's address is **learned, not trusted
-from the control plane**, and re-learned on every packet, so a NAT rebind mid-
-session does not kill the link.
+consoles, invalidated on release. The sender's port is **learned** and re-learned
+on every packet, so a NAT rebind mid-session does not kill the link. **Its address
+must be the one its console logged in at**: the relay sends to wherever the other
+side last wrote from, and one packet with a forged source would aim it at a
+stranger.
+
+The cost of that is a console whose carrier gives it one public address for the
+control port and another for the relay: it cannot be relayed. The same happens to
+one on the server's own network that reaches the two ports by different routes.
+`DropReason::WrongAddress` is what it looks like.
+
+A session has one allocation, and the guest playing through it keeps it. A second
+guest that needs one is told the relay is in use.
 
 ## Deciding between them
 

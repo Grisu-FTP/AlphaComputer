@@ -35,7 +35,8 @@ body{margin:0;padding:0;background:var(--bg);color:var(--ink);
   font-family:ui-monospace,"Cascadia Code",Menlo,Consolas,monospace;font-size:15px;line-height:1.6}
 header{border-bottom:1px solid var(--line);padding:16px}
 header a{color:var(--ink);text-decoration:none;margin-right:16px}
-header a:hover{color:var(--accent)}
+header a:hover,button.link:hover{color:var(--accent)}
+header form{display:inline;margin:0}
 main{max-width:760px;margin:0 auto;padding:24px 16px}
 h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px;color:var(--accent)}
 .sub{color:var(--dim);margin:0 0 24px}
@@ -50,10 +51,10 @@ input{background:#111;border:1px solid var(--line);color:var(--ink);padding:8px;
 button{background:var(--accent);border:0;color:#1a1a1a;padding:8px 18px;border-radius:4px;
   font-family:inherit;font-size:15px;cursor:pointer}
 button.quiet{background:var(--line);color:var(--ink)}
+header button.link{background:none;color:var(--ink);padding:0}
 .err{color:var(--warn)}
 form{margin:8px 0}
 label{display:block;color:var(--dim);font-size:13px;margin-bottom:4px}
-footer{color:var(--dim);font-size:13px;border-top:1px solid var(--line);padding:16px;margin-top:40px;text-align:center}
 code{background:#111;padding:2px 6px;border-radius:3px}
 td code{font-size:13px}
 .panel{overflow-x:auto}
@@ -71,7 +72,7 @@ table.ports td{border:0;padding:2px 8px;font-size:13px}
 
 pub fn shell(title: &str, logged_in: bool, body: &str) -> String {
     let nav = if logged_in {
-        r#"<a href="/">Home</a><a href="/me">Profile</a><a href="/settings">Settings</a><a href="/logout">Sign out</a>"#
+        r#"<a href="/">Home</a><a href="/me">Profile</a><a href="/settings">Settings</a><form method="post" action="/logout"><button class="link">Sign out</button></form>"#
     } else {
         r#"<a href="/">Home</a><a href="/login">Sign in</a><a href="/register">Register</a>"#
     };
@@ -81,7 +82,6 @@ pub fn shell(title: &str, logged_in: bool, body: &str) -> String {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{} — AlphaComputer</title><style>{}</style></head>
 <body><header>{}</header><main>{}</main>
-<footer>AlphaComputer — it matches players up. It does not run your world.</footer>
 </body></html>"#,
         escape(title),
         STYLE,
@@ -124,14 +124,7 @@ pub fn home(
 <tr><th>Total hours played</th><td class="num">{played}</td></tr>
 <tr><th>Connections made directly</th><td class="num">{direct_pct}</td></tr>
 </table></div>
-{per_platform}
-<h2>Getting started</h2>
-<p><a href="/register">Register an account</a> with a username and password, then
-link your consoles to it &mdash; your account name is then used everywhere, on
-every console you own.</p>
-<p class="tag">You do not need an account to play. A console works on its own and
-shows up under its friend-list name; an account is what makes several consoles
-one player.</p>"#,
+{per_platform}"#,
         totals.identities,
         totals.accounts,
         totals.worlds_hosted,
@@ -284,13 +277,12 @@ pub fn profile(
     played_on: &[PlayedOn],
 ) -> String {
     let heading = escape(&name.label());
-    let sub = if account.is_some() {
-        "Signed in with an account, so this name is used on every linked console."
-    } else {
-        "No account, so this is the name your console's friend list reports."
-    };
-
-    let mut out = format!(r#"<h1>{heading}</h1><p class="sub">{sub}</p>"#);
+    let mut out = format!("<h1>{heading}</h1>");
+    if account.is_none() {
+        out.push_str(
+            r#"<p class="sub">No account, so this is the name your console's friend list reports.</p>"#,
+        );
+    }
 
     if let Some(account) = account {
         out.push_str(&format!(

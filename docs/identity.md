@@ -240,6 +240,10 @@ Three consequences fall out of identity and account being the same thing here:
   is `NULL` for every `pc` row in the database, deliberately, rather than a
   filler value that would look like a credential to something reading the
   column later. Protocol 5.
+- **No key is ever taken for one.** A `Hello` naming a `pc:` identity is refused,
+  and a password login clears whatever `public_key` the row has. It was not
+  always so: a key could be staked for anybody's handle, and was then a login
+  to that account which no password change ended. Migration 9 removes them.
 - **No squatting race.** The TOFU risk named above -- someone claims an
   identity before its real owner ever connects -- does not apply: a `pc:`
   row can only ever belong to the account whose handle it is, and getting in
@@ -304,6 +308,13 @@ cost, so raising the cost later does not invalidate existing hashes.
   identically.
 - **Changing a password requires the current one**, even though the session is
   already valid. A browser left open should not be enough to lock its owner out.
+- **Changing a password signs everybody else out**: every other browser, those a
+  linked console opened included, and the desktop login. Consoles keep theirs;
+  they have keys.
+- **Argon2 runs only in `password::Gate`**: off the threads that serve everything
+  else, with no lock held, two at a time and 32 in line. It is slow on purpose,
+  so anybody who can ask for it could otherwise stop the server with it. Past
+  that the website says it is busy and the console port says nothing.
 - A stored hash that will not parse returns `false` rather than erroring: a
   corrupt row fails closed.
 
@@ -339,7 +350,13 @@ One cookie, two kinds of session, distinguished by which columns are set:
 A `CHECK` constraint enforces that at least one side is present. `whoami`
 re-reads the console's *current* account rather than trusting the one frozen in
 the session row, so **linking a console upgrades a browser session that is
-already open**, with no re-login — tested.
+already open**, with no re-login — tested. **Unlinking one ends the sessions it
+opened**: a console is unlinked before it is sold.
+
+**A form is only taken from our own pages** (`only_from_our_own_pages`), by the
+`Sec-Fetch-Site` or `Origin` a browser sends. `SameSite=Lax` does not cover the
+sign-in forms, which need no cookie: another site could sign a visitor in to an
+account of its own, and get the console they linked next.
 
 ### Rules on linking
 

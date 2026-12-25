@@ -112,7 +112,7 @@ impl Harness {
 }
 
 fn limits() -> Limits {
-    Limits { max_transfers: 4, max_bytes: 1 << 20, max_downloads: 4 }
+    Limits { max_transfers: 4, max_bytes: 1 << 20, max_downloads: 4, max_per_address: 4 }
 }
 
 struct Conn {
@@ -431,4 +431,27 @@ async fn a_frame_claiming_four_gigabytes_is_refused_without_being_read() {
     stream.write_all(&[kind::UPLOAD, 0xFF, 0xFF, 0xFF, 0xFF]).await.unwrap();
     let mut conn = Conn { stream, buf: vec![0; MAX_FRAME] };
     assert!(conn.expect_error().await.contains("size limit"));
+}
+
+/// A socket that says nothing costs nothing to open, so however many there are
+/// they must not be what a console waits behind.
+#[tokio::test]
+async fn silent_connections_do_not_keep_consoles_out() {
+    let h = Harness::new(Limits { max_transfers: 1, max_downloads: 1, ..limits() }).await;
+    let token = h.log_in(1);
+    // More than the logged-in connections this server has room for.
+    let mut idle = Vec::new();
+    for _ in 0..6 {
+        idle.push(TcpStream::connect(h.addr).await.unwrap());
+    }
+    let (_conn, code) = start_upload(&h, token).await;
+    assert_eq!(code.len(), 6);
+
+    // One address gets a few, and the rest are closed on accept.
+    for _ in 0..6 {
+        idle.push(TcpStream::connect(h.addr).await.unwrap());
+    }
+    let mut last = idle.pop().unwrap();
+    let read = tokio::time::timeout(PATIENCE, last.read(&mut [0u8; 1])).await.expect("closed");
+    assert!(matches!(read, Ok(0) | Err(_)));
 }

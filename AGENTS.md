@@ -35,6 +35,11 @@ sent back out, deleted. Never decompress, parse or validate one here.
   keep them passing.
 - **Nothing without the magic gets a reply.** The server must never be a UDP
   reflector. This was a real bug caught by a test, not a hypothetical.
+- **Nothing unproven is worth spoofing.** An address that has not answered a
+  challenge is never sent more than came from it, a token never moves a login to
+  another address, and the relay only sends to addresses that logged in.
+- **Argon2 runs in `password::Gate` and nowhere else**, never under a lock.
+- **A `pc:` identity never has a key.** Its credential is the password.
 - **Escape everything on the way into HTML.** Mii names are attacker-controlled.
 - **Playtime is measured, never reported.** A console sends `StillPlaying` and
   nothing else; the seconds it is worth come from this server's clock, capped at
@@ -57,7 +62,7 @@ sent back out, deleted. Never decompress, parse or validate one here.
 ## Tests
 
 ```sh
-cargo test              # 226, all of them fast
+cargo test              # 258, all of them fast
 cargo clippy --all-targets
 ```
 
@@ -65,6 +70,8 @@ Unit tests live beside their module. `tests/end_to_end.rs` drives two consoles
 through the real handler with no sockets; `tests/web_flow.rs` drives the browser
 flow through the real router; `tests/world_transfer.rs` drives world sharing
 through a real TCP listener with consoles logged in through the real handler.
+`tests/hardening.rs` is what somebody hostile can try, each one a hole once;
+`tests/control_port.rs` drives the control loop over real sockets.
 Those catch wiring mistakes between modules — add to them when you add a
 message, a route or a transfer frame.
 
@@ -100,9 +107,11 @@ Name a test after the property it defends, not the function it calls —
 - **No throttle on wrong transfer codes**, as with join codes. Written down in
   docs/transfer.md.
 - **One relay allocation per session.** `Relay::allocate` keys them by session
-  id, so a host whose second guest also fails to punch would take the first
-  guest's allocation. 3DAlpha refuses the second relayed guest rather than
-  breaking the first; lifting the limit means keying allocations by pair.
+  id, so the server refuses a second guest that needs one while the first is
+  using it; lifting the limit means keying allocations by pair.
+- **No limit on logins per address.** A login costs a key pair, so one person can
+  hold many: enough to fill the session list, or to keep places in open sessions
+  for as long as they stay online.
 
 ## Done since, and where the other half lives
 

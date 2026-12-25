@@ -221,7 +221,8 @@ pub fn open_console_session(db: &Db, identity: &PlatformId) -> Result<String> {
 ///
 /// **The account is re-read from the console's current row rather than taken
 /// from the session**, so linking a console updates an open browser session
-/// without a re-login.
+/// without a re-login -- and a console that is on no account any more opens
+/// none, whatever the session was opened with.
 pub fn whoami(db: &Db, token: &str) -> Result<Option<Viewer>> {
     let now = now_unix();
     db.raw(|conn| {
@@ -241,7 +242,6 @@ pub fn whoami(db: &Db, token: &str) -> Result<Option<Viewer>> {
             (Some(platform), Some(id)) => Some(PlatformId::new(platform, &id)?),
             _ => None,
         };
-        // Prefer the console's live account over the one frozen in the session.
         let account = match &console {
             Some(console) => conn
                 .query_row(
@@ -250,11 +250,27 @@ pub fn whoami(db: &Db, token: &str) -> Result<Option<Viewer>> {
                     |row| row.get::<_, Option<i64>>(0),
                 )
                 .optional()?
-                .flatten()
-                .or(account),
+                .flatten(),
             None => account,
         };
         Ok(Some(Viewer { account: account.map(AccountId), console }))
+    })
+}
+
+/// Signs an account out of every browser but the one holding `keep`, those its
+/// consoles signed in included. **For a password change**, which is what
+/// somebody does when another person has got in.
+pub fn end_other_sessions(db: &Db, account: AccountId, keep: &str) -> Result<()> {
+    db.raw(|conn| {
+        conn.execute(
+            "DELETE FROM web_session
+             WHERE token != ?2
+               AND (account_id = ?1
+                    OR (platform, platform_id) IN
+                       (SELECT platform, platform_id FROM identity WHERE account_id = ?1))",
+            params![account.0, keep],
+        )?;
+        Ok(())
     })
 }
 

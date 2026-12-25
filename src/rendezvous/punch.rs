@@ -128,8 +128,10 @@ pub fn candidates_for(
 /// refuses the values that would make the field useful for pointing other
 /// people's consoles at something that is not a game.
 ///
-/// **A private address is exactly what we want here** -- it is only ever tried
-/// by a peer on the same network, where it is harmless.
+/// **A private address is the only thing we want here** -- it is only ever
+/// tried by a peer on the same network, where it is harmless. A public one
+/// would have every console introduced to this one fire at whoever it names,
+/// and a console that really has a public address was seen on it.
 fn is_plausible_local(addr: SocketAddr) -> bool {
     use std::net::IpAddr;
     if addr.port() == 0 {
@@ -137,13 +139,12 @@ fn is_plausible_local(addr: SocketAddr) -> bool {
     }
     match addr.ip() {
         IpAddr::V4(ip) => {
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && !ip.is_documentation()
+            // `100.64/10` is what a carrier's NAT hands out, and two consoles
+            // behind the same one may reach each other on it.
+            let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64;
+            ip.is_private() || ip.is_link_local() || shared
         }
-        IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
 
@@ -227,6 +228,9 @@ mod tests {
             "192.168.1.9:0",
             "[::1]:7717",
             "[::]:7717",
+            // Somebody else's, which every console introduced would fire at.
+            "8.8.8.8:53",
+            "[2606:4700::1]:53",
         ] {
             let got = candidates_for(reflexive, Some(addr(bad)));
             assert_eq!(got.len(), 1, "{bad} should have been refused");

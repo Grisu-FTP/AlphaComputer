@@ -96,6 +96,23 @@ location / {
 }
 ```
 
+**`Host` has to be passed on**, as above: a form's `Origin` is checked against it.
+
+Nothing here limits how fast one address may sign in, register or guess link
+codes, and behind a proxy the server cannot tell addresses apart. On a public
+server do it in nginx:
+
+```nginx
+# in http {}
+limit_req_zone $binary_remote_addr zone=ac_forms:10m rate=30r/m;
+
+# in server {}, with the proxy_* lines above
+location ~ ^/(login|register|settings/link) {
+    limit_req zone=ac_forms burst=10 nodelay;
+    ...
+}
+```
+
 ## The unit's hardening
 
 `alphacomputer.service` runs as a dynamic user with `ProtectSystem=strict`,
@@ -115,6 +132,15 @@ missing columns are added and the file is stamped. That path logs
 `adopted a database that predates schema versioning`. Accounts in such a file
 predate passwords and cannot sign in until an operator sets a hash for them; they
 are not open, because an empty hash never verifies.
+
+**Before upgrading past version 8**, see whether anybody used the key a `pc`
+identity could once be given (migration 9 clears them, and the evidence with
+them):
+
+```sh
+sqlite3 alphacomputer.db "SELECT platform_id, account_id, datetime(claimed_at, 'unixepoch'),
+  datetime(last_seen, 'unixepoch') FROM identity WHERE platform = 'pc' AND public_key IS NOT NULL"
+```
 
 **Never edit a migration that has shipped.** Add another. `CREATE TABLE IF NOT
 EXISTS` is not a migration and will silently skip a table that already exists.

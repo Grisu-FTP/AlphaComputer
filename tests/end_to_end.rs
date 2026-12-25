@@ -695,9 +695,12 @@ fn junk_on_the_port_is_ignored() {
     assert!(server.handle(addr, b"AC", now).is_empty());
     assert!(server.handle(addr, b"ACMP", now).is_empty());
 
-    // Correct magic but nonsense after it: one small error, never a crash.
+    // Correct magic but nonsense after it: one error no longer than it was, and
+    // none where that leaves no room for one. Never a crash.
     let mut nearly = b"ACMP".to_vec();
     nearly.extend_from_slice(&[0xAB, 0xCD]);
+    assert!(server.handle(addr, &nearly, now).is_empty());
+    nearly.resize(64, 0);
     assert_eq!(server.handle(addr, &nearly, now).len(), 1);
 
     for len in 0..64 {

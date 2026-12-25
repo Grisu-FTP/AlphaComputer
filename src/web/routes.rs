@@ -7,8 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -38,7 +39,7 @@ pub fn router(state: WebState) -> Router {
         .route("/register", get(register_page).post(register_submit))
         .route("/login", get(login_page).post(login_password))
         .route("/login/code", post(login_code))
-        .route("/logout", get(logout))
+        .route("/logout", post(logout))
         .route("/me", get(profile))
         .route("/settings", get(settings))
         .route("/settings/name", post(set_name))
@@ -47,7 +48,52 @@ pub fn router(state: WebState) -> Router {
         .route("/settings/link", post(link_console))
         .route("/settings/unlink", post(unlink_console))
         .route("/healthz", get(|| async { "ok" }))
+        .layer(middleware::from_fn(only_from_our_own_pages))
         .with_state(state)
+}
+
+/// **Every form here is submitted by a page here.** `SameSite=Lax` keeps another
+/// site from using a visitor's cookie, and does nothing about the forms that
+/// need none: signing a visitor in to the attacker's account, so that the
+/// console they link next is linked to it.
+///
+/// A browser says where a form came from and a page cannot change it.
+/// **Neither header at all is let through**: that is a console's browser or no
+/// browser, and every one that could be used for this sends one.
+async fn only_from_our_own_pages(request: Request, next: Next) -> Response {
+    if request.method() == Method::POST && is_foreign(request.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            page(
+                "Not from here",
+                false,
+                pages::message("That form came from another site", "Open the page here and try again."),
+            ),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn is_foreign(headers: &HeaderMap) -> bool {
+    // A header that is there and is not text is not one of our pages' either.
+    let read = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    if let Some(site) = read("sec-fetch-site") {
+        return !matches!(site, "same-origin" | "none");
+    }
+    let Some(origin) = read("origin") else {
+        return false;
+    };
+    // The scheme is the proxy's and the port may be dropped by it, so it is the
+    // names that are compared.
+    let ours = read("host").and_then(host_name);
+    let theirs = origin.split_once("://").and_then(|(_, rest)| host_name(rest));
+    theirs.is_none() || theirs != ours
+}
+
+fn host_name(authority: &str) -> Option<String> {
+    let authority: axum::http::uri::Authority = authority.parse().ok()?;
+    Some(authority.host().to_ascii_lowercase())
 }
 
 /// Reads our cookie out of the header. Written by hand rather than pulling in a
@@ -67,6 +113,23 @@ fn viewer(state: &WebState, headers: &HeaderMap) -> Option<Viewer> {
 
 fn page(title: &str, signed_in: bool, body: String) -> Response {
     Html(pages::shell(title, signed_in, &body)).into_response()
+}
+
+/// More passwords are waiting to be checked than this server will hold.
+fn busy() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        page("Busy", false, pages::message("Too many people at once", "Try again in a moment.")),
+    )
+        .into_response()
+}
+
+/// Runs a password check or hash where it cannot hold anything else up.
+async fn off_the_server<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Box<Response>> {
+    let place = password::WEBSITE.enter().ok_or_else(|| Box::new(busy()))?;
+    place.run(work).await.ok_or_else(|| Box::new(internal_error()))
 }
 
 fn internal_error() -> Response {
@@ -160,9 +223,11 @@ async fn register_submit(
         Ok(email) => email,
         Err(e) => return refill(e.to_string()),
     };
-    let hash = match password::prepare(&form.password, &form.confirm) {
-        Ok(hash) => hash,
-        Err(e) => return refill(e.to_string()),
+    let (fresh, confirm) = (form.password.clone(), form.confirm.clone());
+    let hash = match off_the_server(move || password::prepare(&fresh, &confirm)).await {
+        Ok(Ok(hash)) => hash,
+        Ok(Err(e)) => return refill(e.to_string()),
+        Err(response) => return *response,
     };
 
     let account = match state
@@ -220,10 +285,14 @@ async fn login_password(
     State(state): State<WebState>,
     Form(form): Form<PasswordForm>,
 ) -> Response {
-    match state
-        .db
-        .verify_password_login(&form.username, &form.password)
-    {
+    let db = Arc::clone(&state.db);
+    let checked =
+        off_the_server(move || db.verify_password_login(&form.username, &form.password)).await;
+    let checked = match checked {
+        Ok(checked) => checked,
+        Err(response) => return *response,
+    };
+    match checked {
         Ok(Some(account)) => match linkcode::open_account_session(&state.db, account.id) {
             Ok(token) => sign_in_and_redirect(&token, "/me"),
             Err(e) => {
@@ -490,15 +559,44 @@ async fn set_password(
         Ok(Some(stored)) => stored,
         _ => return internal_error(),
     };
-    if !password::verify(&form.current, &stored) {
-        return settings_page(&state, &account, Some("That is not your current password."), None);
-    }
-    match password::prepare(&form.fresh, &form.confirm) {
+    let hashed = off_the_server(move || {
+        password::verify(&form.current, &stored)
+            .then(|| password::prepare(&form.fresh, &form.confirm))
+    })
+    .await;
+    let hashed = match hashed {
+        Ok(Some(hashed)) => hashed,
+        Ok(None) => {
+            return settings_page(&state, &account, Some("That is not your current password."), None)
+        }
+        Err(response) => return *response,
+    };
+    match hashed {
         Ok(hash) => match state.db.set_password_hash(account.id, &hash) {
-            Ok(()) => settings_after(&state, account.id, "Password changed."),
+            Ok(()) => {
+                sign_out_everybody_else(&state, &account, &headers);
+                settings_after(
+                    &state,
+                    account.id,
+                    "Password changed. Every other browser and desktop login was signed out.",
+                )
+            }
             Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
         },
         Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
+    }
+}
+
+/// **The reason to change a password is that somebody else has it**, so nothing
+/// it opened may outlive it: the other browsers, and the desktop login, whose
+/// whole credential it was. Consoles have keys of their own and stay.
+fn sign_out_everybody_else(state: &WebState, account: &Account, headers: &HeaderMap) {
+    let keep = session_token(headers).unwrap_or_default();
+    if let Err(e) = linkcode::end_other_sessions(&state.db, account.id, &keep) {
+        tracing::error!(error = %e, "ending the other sessions after a password change");
+    }
+    if let Ok(desktop) = PlatformId::new(Platform::Pc, account.handle.folded()) {
+        state.rendezvous.lock().expect("rendezvous mutex poisoned").end_login(&desktop);
     }
 }
 

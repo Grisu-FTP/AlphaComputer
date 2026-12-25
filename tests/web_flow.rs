@@ -373,7 +373,7 @@ async fn signing_out_ends_the_session() {
     let token = token.unwrap();
     assert_eq!(site.get("/me", Some(&token)).await.0, StatusCode::OK);
 
-    site.get("/logout", Some(&token)).await;
+    site.post("/logout", "", Some(&token)).await;
     assert_eq!(
         site.get("/me", Some(&token)).await.0,
         StatusCode::SEE_OTHER,

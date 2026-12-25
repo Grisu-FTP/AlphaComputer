@@ -37,3 +37,7 @@ transfer_dir = "/var/lib/alphacomputer/transfers"
 max_transfers = 32
 max_transfer_bytes = 268435456
 max_downloads_per_transfer = 8
+
+# Worlds shared at once from one address, so that one person with many logins
+# cannot take every share. Raise it if many players share one public address.
+max_transfers_per_address = 4
