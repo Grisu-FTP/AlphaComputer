@@ -112,7 +112,14 @@ impl Harness {
 }
 
 fn limits() -> Limits {
-    Limits { max_transfers: 4, max_bytes: 1 << 20, max_downloads: 4, max_per_address: 4 }
+    Limits {
+        max_transfers: 4,
+        max_bytes: 1 << 20,
+        max_downloads: 4,
+        max_per_address: 4,
+        max_downloads_per_address: 8,
+        max_idle: Some(Duration::from_secs(15 * 60)),
+    }
 }
 
 struct Conn {
@@ -398,6 +405,20 @@ async fn downloads_of_one_world_are_capped() {
     first.expect(kind::FOUND).await;
     let mut second = h.open(Request::Download { token: guest, code }).await;
     assert!(second.expect_error().await.contains("too many"));
+}
+
+/// Whichever worlds they are: somebody can share the ones they download, and
+/// would otherwise hold every connection this server has.
+#[tokio::test]
+async fn downloads_by_one_address_are_capped_over_every_world() {
+    let h = Harness::new(Limits { max_downloads_per_address: 1, ..limits() }).await;
+    let (_a, first) = start_upload(&h, h.log_in(1)).await;
+    let (_b, second) = start_upload(&h, h.log_in(2)).await;
+    let token = h.log_in(3);
+    let mut down = h.open(Request::Download { token, code: first }).await;
+    down.expect(kind::FOUND).await;
+    let mut other = h.open(Request::Download { token, code: second }).await;
+    assert!(other.expect_error().await.contains("your network"));
 }
 
 /// The transfer port's version of the control port's rule: a scanner gets a

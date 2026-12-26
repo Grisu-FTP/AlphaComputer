@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 use crate::directory::CODE_ALPHABET;
 use crate::identity::platform_id::PlatformId;
+use crate::net::network_of;
 use crate::wire::msg::TOKEN_LEN;
 
 pub const CODE_LEN: usize = 6;
@@ -45,7 +46,13 @@ pub struct Limits {
     pub max_transfers: usize,
     pub max_bytes: u64,
     pub max_downloads: usize,
+    /// Shares from one address.
     pub max_per_address: usize,
+    /// Downloads by one address, whichever worlds they are of.
+    pub max_downloads_per_address: usize,
+    /// How long a finished world stays up with nobody downloading it. `None`
+    /// is for as long as its owner is online.
+    pub max_idle: Option<Duration>,
 }
 
 /// How far an upload has got. Downloads watch this.
@@ -77,6 +84,9 @@ pub struct Transfer {
     /// When the owner left with downloads still running. `None` while the owner
     /// is online.
     lingering_since: Mutex<Option<Instant>>,
+    /// When this share was last of use to anybody: it was finished, a download
+    /// of it was, or one was seen to be getting on.
+    last_used: Mutex<Instant>,
     /// Bytes sent to downloads, as (second, bytes), oldest first.
     delivered: Mutex<Vec<(Instant, u64)>>,
 }
@@ -95,7 +105,14 @@ impl Transfer {
     }
 
     pub fn complete(&self) {
+        self.used(Instant::now());
         self.progress.send_modify(|p| p.complete = true);
+    }
+
+    /// A download of it got to its end. **That counts however small the world**:
+    /// a floor in bytes alone would end one that is smaller than the floor.
+    pub fn used(&self, now: Instant) {
+        *self.last_used.lock().expect("transfer mutex poisoned") = now;
     }
 
     fn end(&self, reason: &str) {
@@ -154,16 +171,30 @@ impl Transfer {
         }
         let window = elapsed.min(LINGER_WINDOW);
         let required = LINGER_MIN_BYTES.saturating_mul(window.as_secs()) / LINGER_STEP.as_secs();
+        self.taken_in(window, now) >= required
+    }
+
+    /// Whether nobody has had any use of it for `max`. A download that is
+    /// running keeps it only at the pace a lingering share asks for, or one
+    /// that never reads would keep it for ever.
+    fn is_idle(&self, max: Duration, now: Instant) -> bool {
+        if self.downloads() > 0 && self.taken_in(LINGER_STEP, now) >= LINGER_MIN_BYTES {
+            self.used(now);
+        }
+        let last = *self.last_used.lock().expect("transfer mutex poisoned");
+        now.saturating_duration_since(last) >= max
+    }
+
+    /// What the downloads together were sent in the last `window`.
+    fn taken_in(&self, window: Duration, now: Instant) -> u64 {
         let from = now.checked_sub(window);
-        let got: u64 = self
-            .delivered
+        self.delivered
             .lock()
             .expect("transfer log mutex poisoned")
             .iter()
             .filter(|(at, _)| from.is_none_or(|f| *at >= f))
             .map(|(_, n)| n)
-            .sum();
-        got >= required
+            .sum()
     }
 }
 
@@ -175,9 +206,30 @@ impl Drop for DownloadSlot {
     }
 }
 
+type Downloading = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+/// A place among one address's downloads, released on drop.
+pub struct AddressSlot {
+    downloading: Downloading,
+    network: IpAddr,
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut map = self.downloading.lock().expect("transfer downloads mutex poisoned");
+        if let Some(n) = map.get_mut(&self.network) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.network);
+            }
+        }
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     limits: Limits,
+    downloading: Downloading,
     by_code: Mutex<HashMap<String, Arc<Transfer>>>,
 }
 
@@ -201,7 +253,7 @@ impl Store {
         if cleared > 0 {
             tracing::info!(cleared, "cleared shared worlds left by the last run");
         }
-        Ok(Self { dir, limits, by_code: Mutex::new(HashMap::new()) })
+        Ok(Self { dir, limits, downloading: Arc::default(), by_code: Mutex::new(HashMap::new()) })
     }
 
     pub fn limits(&self) -> Limits {
@@ -271,10 +323,25 @@ impl Store {
             progress,
             downloads: AtomicUsize::new(0),
             lingering_since: Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
             delivered: Mutex::new(Vec::new()),
         });
         map.insert(code, Arc::clone(&transfer));
         Ok(transfer)
+    }
+
+    /// A download by `from`, if it has not as many running as one address may.
+    /// **Counted over every world**, since somebody can share the worlds they
+    /// then download and would otherwise hold every connection there is.
+    pub fn download_from(&self, from: IpAddr) -> Option<AddressSlot> {
+        let network = network_of(from);
+        let mut map = self.downloading.lock().expect("transfer downloads mutex poisoned");
+        let running = map.get(&network).copied().unwrap_or(0);
+        if running >= self.limits.max_downloads_per_address {
+            return None;
+        }
+        map.insert(network, running + 1);
+        Some(AddressSlot { downloading: Arc::clone(&self.downloading), network })
     }
 
     /// Case- and separator-insensitive, like a join code.
@@ -348,6 +415,26 @@ impl Store {
         }
     }
 
+    /// Ends every finished share whose owner is still here and which nobody has
+    /// downloaded for [`Limits::max_idle`]. An upload still arriving has a floor
+    /// of its own, and a lingering share has [`Store::sweep_lingering`].
+    pub fn sweep_idle(&self, now: Instant) {
+        let Some(max) = self.limits.max_idle else {
+            return;
+        };
+        let finished: Vec<Arc<Transfer>> = self
+            .lock()
+            .values()
+            .filter(|t| t.progress().complete && !t.is_lingering())
+            .cloned()
+            .collect();
+        for t in finished {
+            if t.is_idle(max, now) {
+                self.end(&t, "nobody was downloading it");
+            }
+        }
+    }
+
     /// Ends every lingering share that nobody is downloading or whose
     /// downloads have fallen below the floor.
     pub fn sweep_lingering(&self, now: Instant) {
@@ -374,17 +461,6 @@ fn finish_ending(transfer: &Transfer, reason: &str) {
         Err(e) => tracing::warn!(error = %e, path = %transfer.path.display(), "deleting a shared world"),
     }
     tracing::info!(code = %transfer.code, reason, "a shared world ended");
-}
-
-/// What counts as one address. **An IPv6 customer is given a /64 at least**, so
-/// counting single ones would count nothing.
-pub(super) fn network_of(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => {
-            IpAddr::V6(std::net::Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)))
-        }
-        v4 => v4,
-    }
 }
 
 fn is_ours(path: &Path) -> bool {
@@ -420,8 +496,17 @@ mod tests {
         PlatformId::new(Platform::Ctr, &format!("{:012}", friend_code_for(n))).unwrap()
     }
 
+    const IDLE: Duration = Duration::from_secs(15 * 60);
+
     fn limits() -> Limits {
-        Limits { max_transfers: 2, max_bytes: 1024, max_downloads: 2, max_per_address: 2 }
+        Limits {
+            max_transfers: 2,
+            max_bytes: 1024,
+            max_downloads: 2,
+            max_per_address: 2,
+            max_downloads_per_address: 2,
+            max_idle: Some(IDLE),
+        }
     }
 
     struct Dir(PathBuf);
@@ -601,7 +686,7 @@ mod tests {
     }
 
     /// Logins are free and addresses are not, so it is addresses that are
-    /// counted -- by the /64 where a customer has that many.
+    /// counted -- by the /56 where a customer has that many.
     #[test]
     fn one_address_cannot_hold_every_share() {
         let dir = Dir::new();
@@ -610,10 +695,74 @@ mod tests {
         for n in 1..=2u8 {
             store.begin([n; 16], who(n.into()), ip(&format!("2001:db8::{n}")), "W").unwrap();
         }
-        assert!(store.begin([3; 16], who(3), ip("2001:db8::3"), "W").is_err());
-        store.begin([4; 16], who(4), ip("2001:db8:0:1::1"), "W").unwrap();
+        assert!(store.begin([3; 16], who(3), ip("2001:db8:0:ff::3"), "W").is_err());
+        store.begin([4; 16], who(4), ip("2001:db8:0:100::1"), "W").unwrap();
         store.begin([5; 16], who(5), HERE, "W").unwrap();
         // Replacing its own does not count twice.
         store.begin([2; 16], who(2), ip("2001:db8::2"), "W").unwrap();
+    }
+
+    #[test]
+    fn one_address_cannot_hold_every_download() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let first = store.download_from(HERE).unwrap();
+        let _second = store.download_from(HERE).unwrap();
+        assert!(store.download_from(HERE).is_none());
+        assert!(store.download_from("198.51.100.2".parse().unwrap()).is_some());
+        drop(first);
+        assert!(store.download_from(HERE).is_some(), "one that ended gives its place back");
+    }
+
+    #[test]
+    fn a_finished_world_nobody_downloads_does_not_stay_for_ever() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let t = complete(&store, 1, 1);
+        let uploading = store.begin([2; 16], who(2), HERE, "W").unwrap();
+        let t0 = Instant::now();
+        store.sweep_idle(t0 + IDLE - Duration::from_secs(5));
+        assert!(t.progress().ended.is_none());
+
+        // Somebody gets it, and it has the whole time again.
+        t.used(t0 + IDLE);
+        store.sweep_idle(t0 + 2 * IDLE - Duration::from_secs(5));
+        assert!(t.progress().ended.is_none());
+        store.sweep_idle(t0 + 2 * IDLE);
+        assert!(t.progress().ended.is_some());
+        assert!(!t.path.exists());
+        assert!(uploading.progress().ended.is_none(), "it is not finished, so not idle");
+    }
+
+    #[test]
+    fn only_a_download_that_is_getting_on_keeps_an_idle_world() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, limits()).unwrap();
+        let t = complete(&store, 1, 1);
+        let _slot = t.try_download(2).unwrap();
+        let t0 = Instant::now();
+        // A big world on a slow line: an hour of it.
+        for minute in 1..=60 {
+            let at = t0 + Duration::from_secs(minute * 60);
+            t.record_sent(at, LINGER_MIN_BYTES);
+            store.sweep_idle(at);
+            assert!(t.progress().ended.is_none(), "minute {minute}");
+        }
+        // Then it reads a byte a minute, and is still connected.
+        for minute in 61..=80 {
+            let at = t0 + Duration::from_secs(minute * 60);
+            t.record_sent(at, 1);
+            store.sweep_idle(at);
+        }
+        assert!(t.progress().ended.is_some());
+    }
+
+    #[test]
+    fn the_idle_limit_can_be_turned_off() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, Limits { max_idle: None, ..limits() }).unwrap();
+        let t = complete(&store, 1, 1);
+        store.sweep_idle(Instant::now() + 100 * IDLE);
+        assert!(t.progress().ended.is_none());
     }
 }

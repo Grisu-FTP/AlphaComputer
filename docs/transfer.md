@@ -135,10 +135,24 @@ Ends whatever this login is sharing. Idempotent.
 |---|---|
 | The uploader's login ends (no keepalive for 60 s, or it logged in again), and no download is running or the upload was unfinished | Deleted on the next sweep, within 5 s. |
 | The uploader's login ends **while a download of the finished world is running** | Kept; see below. |
+| Nobody has downloaded the finished world for 15 minutes | Deleted on the next sweep; see below. |
 | `Stop` | Deleted immediately. |
 | A second `Upload` from the same console | The first is deleted. |
-| The upload drops, stalls for 30 s, overruns `max_transfer_bytes`, or ends short | Deleted; downloads in progress get an `Error`. |
+| The upload drops, stalls for 30 s, brings less than 1 MiB in 2 minutes, overruns `max_transfer_bytes`, or ends short | Deleted; downloads in progress get an `Error`. |
 | The server restarts | Everything is deleted. Nothing here is persisted. |
+
+### Nobody downloads it
+
+A finished world is given up after `max_transfer_idle_minutes` (15) of no use to
+anybody, **with its owner still online**. The time starts when the upload is
+finished and again whenever a download is; one that is running holds it off only
+while the downloads take 1 MiB per 2 minutes together. It is a time and not a
+number of bytes because worlds are small: one of 2 MB, downloaded by the one
+friend it was for, would fail any floor. An upload still arriving is not idle.
+
+**The uploading console is not told.** Its connection ended with `Stored`, so it
+goes on showing a code that no longer works, and whoever types it is told that
+no world is being shared with it.
 
 ### The host may leave
 
@@ -166,19 +180,34 @@ the end of a world is not cut off because the host closed their 3DS.
 | `max_transfers` | 32 | worlds shared at once; with the next, the disk budget |
 | `max_transfer_bytes` | 256 MiB | the largest compressed world |
 | `max_downloads_per_transfer` | 8 | concurrent downloads of one world |
-| `max_transfers_per_address` | 4 | worlds shared at once from one address (an IPv6 /64) |
+| `max_transfers_per_address` | 4 | worlds shared at once from one address |
+| `max_downloads_per_address` | 8 | downloads running at once from one address, of any worlds |
+| `max_transfer_idle_minutes` | 15 | a finished world nobody downloads is given up; 0 for never |
+
+An IPv6 address is counted by its /56, which is what one subscriber may have.
 
 **Connections are counted apart until they have shown a login**: 256 of them, 8
 from one address, 10 s each for the whole request. A socket costs nothing to open,
 so ones that say nothing must not use up the room of ones that have logged in.
+**When the 256 are full a new one takes the place of an old one**, from whichever
+address holds the most: a console says what it wants at once, so what has waited
+is not one.
 Those get `max_transfers × (max_downloads_per_transfer + 1)`. A download whose
 console stops reading for 30 s is dropped.
+
+**An upload must bring 1 MiB every 2 minutes** (some 9 KB/s) or it is ended, so a
+byte now and then does not hold a share. A world that is all here within the first
+2 minutes is never held to it.
 
 ## What is not defended
 
 - **Codes are unlisted, not secret**, the same as a locked session's join code.
   31⁶ is about 887 million, and there is no throttle on wrong guesses. Anyone
   logged in who guesses a live code gets that world.
+- **Shares can still be held by enough addresses.** Downloading a world keeps it
+  up, and nothing says whose download it is, so `max_transfers /
+  max_transfers_per_address` addresses -- 8 by default -- can hold every share by
+  fetching their own every few minutes.
 - **It is file hosting for anyone with a login**, and a login is a fresh key
   pair away. The bounds are the size cap, one share per console, four per
   address, and the share ending with the login. There is no content check, and there cannot be one

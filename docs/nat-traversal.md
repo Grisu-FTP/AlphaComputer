@@ -58,6 +58,8 @@ Because it costs real bandwidth, every allocation carries:
 | Max lifetime | 6 h | A forgotten session cannot relay forever. |
 | Byte budget | 2 GiB | Bounds what one pair can cost. |
 | Max payload | 1400 B | Larger is not plausible console traffic. |
+| Rate | 1 MiB/s | Bounds what one pair can take from the others. A console's link sends about that at most; less and it is held up by its own resends. |
+| Per address | 4 | Any two logins get a relay by saying their punch failed. |
 | Concurrent allocations | 64 | The bandwidth dial. `relay_enabled = false` turns it off entirely. |
 
 The token is the only credential — 16 random bytes, handed to exactly two

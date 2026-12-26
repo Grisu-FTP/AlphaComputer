@@ -37,8 +37,10 @@ pub use msg::{ClientMsg, ServerMsg, MsgId};
 /// build now -- AlphaSwitch and AlphaSwitch² both send `switch:` -- and the
 /// identity cannot say which. 7 added `PunchNowGuest`: a host is told whose
 /// save the guest it is being introduced to plays. 8 added `StillPlayingWith`:
-/// a console with more than one player at it says who the others are.
-pub const PROTOCOL: u16 = 8;
+/// a console with more than one player at it says who the others are. 9 took
+/// `HelloPassword` away, which carried the password as it was typed, and put
+/// `AskLoginKey`, `LoginKey` and `SealedLogin` in its place.
+pub const PROTOCOL: u16 = 9;
 
 /// **The oldest protocol this server still reads.** Protocol 6 changed only
 /// the two `Hello`s, and only by appending a field, so a protocol-5 console is
@@ -52,6 +54,9 @@ pub const PROTOCOL: u16 = 8;
 /// [`GUEST_SAVES_SINCE`] is ever sent it. 8 likewise only added one, which an
 /// older console never sends: its `StillPlaying` still means one player.
 ///
+/// 9 changed only the login of the `pc` build, which nothing had shipped with:
+/// a console signs in as it did and never sees any of it.
+///
 /// Raise it together with `PROTOCOL` the next time any message *other* than
 /// the `Hello`s changes shape; a decoder that needs a login's version to read
 /// a later message is a decoder this one is not.
@@ -59,6 +64,9 @@ pub const OLDEST_PROTOCOL: u16 = 5;
 
 /// The first protocol whose `Hello`s carry a port.
 pub const PORT_SINCE: u16 = 6;
+
+/// The first protocol a password may be sent with, and it is encrypted.
+pub const SEALED_SINCE: u16 = 9;
 
 /// The first protocol whose hosts are sent `PunchNowGuest`. An older host gets
 /// a plain `PunchNow` and keeps its guests' saves by name, as it always did.

@@ -16,9 +16,10 @@ use std::net::SocketAddr;
 
 use alphacomputer::wire::msg::{
     AccountSave, Beside, Candidate, CandidateKind, ClientMsg, SaveProfile, ServerMsg, SessionInfo,
-    SAVE_ID_LEN, TOKEN_LEN,
+    COOKIE_LEN, SAVE_ID_LEN, TOKEN_LEN,
 };
 use alphacomputer::transfer::frame::{self, kind, Request, MAGIC, TRANSFER_PROTOCOL};
+use alphacomputer::identity::sealed;
 use alphacomputer::wire::PROTOCOL;
 
 fn addr(s: &str) -> SocketAddr {
@@ -64,6 +65,24 @@ fn main() {
 
     let token = [0x11u8; TOKEN_LEN];
 
+    // A whole password login from fixed secrets. **A client that makes these
+    // bytes from them does the key agreement as this server does**, which no
+    // round trip on its own side would show.
+    let client_secret = [0x65u8; 32];
+    let login_key = ServerMsg::LoginKey {
+        lasting: sealed::public_of(&[0x21; 32]),
+        passing: sealed::public_of(&[0x43; 32]),
+        cookie: [0x7e; COOKIE_LEN],
+    };
+    let sealed_login = sealed::answer(
+        &client_secret,
+        &login_key,
+        "Grisu",
+        "correct horse battery staple",
+        "alphax64",
+    )
+    .unwrap();
+
     let client: Vec<(&str, ClientMsg)> = vec![
         (
             "kAcHello",
@@ -83,14 +102,13 @@ fn main() {
             ClientMsg::Auth { signature: [0x5c; 64], platform_name: None },
         ),
         (
-            "kAcHelloPassword",
-            ClientMsg::HelloPassword {
-                protocol: PROTOCOL,
-                handle: "Grisu".into(),
-                password: "correct horse battery staple".into(),
-                port: Some("alphax64".into()),
-            },
+            // From the client secret 0x65 thirty-two times, as is the next.
+            "kAcAskLoginKey",
+            sealed::ask(&client_secret),
         ),
+        // The answer to kAcLoginKey for "Grisu", "correct horse battery staple"
+        // and "alphax64".
+        ("kAcSealedLogin", sealed_login),
         ("kAcKeepalive", ClientMsg::Keepalive { token }),
         ("kAcStillPlaying", ClientMsg::StillPlaying { token }),
         (
@@ -184,6 +202,7 @@ fn main() {
             "kAcChallenge",
             ServerMsg::Challenge { nonce: [0x7e; 32], reflexive: addr("203.0.113.7:51000") },
         ),
+        ("kAcLoginKey", login_key),
         (
             "kAcAuthOkLinked",
             ServerMsg::AuthOk {

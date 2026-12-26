@@ -5,7 +5,7 @@
 //! NAT mapping, and keep its session -- the keepalive re-learns the address.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,14 +13,18 @@ use rand::RngCore;
 
 use crate::db::{Db, StatColumn};
 use crate::directory::{Directory, DirectoryError, Session};
-use crate::identity::account::{resolve_display_name, Account, Identity};
+use crate::identity::account::{resolve_display_name, Identity};
 use crate::identity::auth::{AuthError, Challenge, Outcome, PublicKey};
 use crate::identity::platform_id::{Platform, PlatformId};
 use crate::identity::port::Port;
-use crate::relay::{self, Relay};
+use crate::net::network_of;
+use crate::relay::{self, Relay, RelayError};
+use crate::rendezvous::desktop::{Checked, DesktopLogins, PasswordLogin, NOT_FOR_US};
+use crate::rendezvous::peers::Peers;
 use crate::rendezvous::punch::{candidates_for, Attempt, PunchState, Side, PUNCH_WINDOW};
+use crate::throttle::Allowances;
 use crate::web::linkcode;
-use crate::wire::msg::{Beside, ClientMsg, MsgId, ServerMsg, TOKEN_LEN};
+use crate::wire::msg::{Beside, ClientMsg, ServerMsg, MAX_SESSIONS, TOKEN_LEN};
 use crate::wire::{WireError, GUEST_SAVES_SINCE, MAGIC};
 
 /// A console that has not been heard from in this long is forgotten.
@@ -35,6 +39,17 @@ pub const CHALLENGE_SWEEP: Duration = Duration::from_secs(60);
 /// then shortens the time a console has to answer, where refusing new ones
 /// would shut every console out until the flood's expired.
 pub const MAX_CHALLENGES: usize = 65_536;
+
+/// How many consoles may be logged in from one address unless the operator says
+/// otherwise. **A login costs a key pair and an address does not come so
+/// easily**, so this is what keeps one person from filling the session list.
+/// Far above a household, for the addresses many players share.
+pub const MAX_LOGINS_PER_ADDRESS: usize = 32;
+
+/// Logins from one address, whoever they are for: enough for every console it may
+/// have to come back at once, then one every two seconds. A login is several
+/// writes with the control plane locked, and this is what bounds them.
+const LOGINS_PER_ADDRESS: (u32, Duration) = (64, Duration::from_secs(2));
 
 /// What a token this server does not know is told, and one that is known but
 /// came from somewhere its console has not logged in. **No longer than the
@@ -136,36 +151,6 @@ impl Challenges {
     }
 }
 
-/// A `HelloPassword`, apart from the server that will answer it. **Checking a
-/// password is slow on purpose**, so it is done between the two, with nothing
-/// locked: see `control::serve`.
-pub struct PasswordLogin {
-    protocol: u16,
-    handle: String,
-    password: String,
-    port: Option<String>,
-}
-
-impl PasswordLogin {
-    /// `None` for every other datagram, a malformed one of these included:
-    /// [`Rendezvous::handle`] has the answer to those.
-    pub fn read(datagram: &[u8]) -> Option<Self> {
-        if datagram.get(MAGIC.len()) != Some(&(MsgId::HelloPassword as u8)) {
-            return None;
-        }
-        match ClientMsg::decode(datagram) {
-            Ok(ClientMsg::HelloPassword { protocol, handle, password, port }) => {
-                Some(Self { protocol, handle, password, port })
-            }
-            _ => None,
-        }
-    }
-
-    pub fn check(&self, db: &Db) -> anyhow::Result<Option<Account>> {
-        db.verify_password_login(&self.handle, &self.password)
-    }
-}
-
 /// **What goes to an address nobody has proved is theirs is never longer than
 /// what came from it.** The magic is in every console, so anybody can send this
 /// port a datagram with a stranger's address on it, and the reply must not be
@@ -209,7 +194,10 @@ pub struct Rendezvous {
     /// What `AuthOk` tells a console about world sharing. 0 until
     /// `set_transfer_port` says otherwise, which is "this server does not".
     transfer_port: u16,
-    peers: HashMap<[u8; TOKEN_LEN], Peer>,
+    max_logins_per_address: usize,
+    peers: Peers,
+    logins: Allowances<IpAddr>,
+    desktop: Arc<DesktopLogins>,
     challenges: Challenges,
     /// Keyed by the session **and the guest**: two may be trying the same host
     /// at once, and one must not settle or replace the other's.
@@ -224,6 +212,9 @@ impl Rendezvous {
         relay_enabled: bool,
         relay_public: Option<SocketAddr>,
     ) -> Self {
+        // Desktop builds remember this key, so making one up instead would have
+        // every one of them refuse this server.
+        let secret = db.login_secret().expect("the database holds the login key");
         Self {
             db,
             directory: Directory::new(max_sessions),
@@ -231,7 +222,10 @@ impl Rendezvous {
             relay_public,
             relay_enabled,
             transfer_port: 0,
-            peers: HashMap::new(),
+            max_logins_per_address: MAX_LOGINS_PER_ADDRESS,
+            peers: Peers::default(),
+            logins: Allowances::new(LOGINS_PER_ADDRESS.0, LOGINS_PER_ADDRESS.1),
+            desktop: Arc::new(DesktopLogins::new(secret)),
             challenges: Challenges::default(),
             attempts: HashMap::new(),
         }
@@ -248,6 +242,16 @@ impl Rendezvous {
         self.transfer_port = port;
     }
 
+    /// The password logins, which the control port reads and checks without
+    /// holding this server.
+    pub fn desktop(&self) -> Arc<DesktopLogins> {
+        Arc::clone(&self.desktop)
+    }
+
+    pub fn set_max_logins_per_address(&mut self, max: usize) {
+        self.max_logins_per_address = max;
+    }
+
     /// Who a login token belongs to, for the transfer port, which takes the
     /// same token rather than a login of its own.
     pub fn identity_for(&self, token: &[u8; TOKEN_LEN]) -> Option<PlatformId> {
@@ -259,8 +263,8 @@ impl Rendezvous {
     /// owner's own profile page.
     pub fn playing_with(&self, identity: &PlatformId) -> Option<&[Beside]> {
         self.peers
-            .values()
-            .find(|p| p.identity == *identity && p.last_play_ping.is_some())
+            .of(identity)
+            .filter(|p| p.last_play_ping.is_some())
             .map(|p| p.beside.as_slice())
     }
 
@@ -268,15 +272,14 @@ impl Rendezvous {
     /// first player of each. **A console's guests are in one session only**: the
     /// one it hosts, or else the one it joined last.
     fn people_in(&self, session: &Session) -> u8 {
-        let beside: usize = self
-            .peers
-            .values()
-            .filter(|p| match self.directory.by_host(&p.identity) {
-                Some(hosted) => hosted.id == session.id,
-                None => p.joined == Some(session.id),
-            })
-            .map(|p| p.beside.len())
-            .sum();
+        let guests = session
+            .players
+            .iter()
+            .filter(|id| self.directory.by_host(id).is_none())
+            .filter_map(|id| self.peers.of(id))
+            .filter(|p| p.joined == Some(session.id));
+        let beside: usize =
+            self.peers.of(&session.host).into_iter().chain(guests).map(|p| p.beside.len()).sum();
         session.player_count().saturating_add(beside.min(u8::MAX as usize) as u8)
     }
 
@@ -307,7 +310,7 @@ impl Rendezvous {
     /// **A malformed or unauthorised datagram produces at most one reply**, and
     /// never a longer one than it was ([`unproven`]).
     ///
-    /// A `HelloPassword` is answered here like the rest, but **the control port
+    /// A `SealedLogin` is answered here like the rest, but **the control port
     /// never brings one**: it would hold the lock for a whole Argon2 check. It
     /// does the same two steps with the lock released between them.
     pub fn handle(&mut self, from: SocketAddr, datagram: &[u8], now: Instant) -> Vec<Outgoing> {
@@ -319,6 +322,10 @@ impl Rendezvous {
         // `BadMagic`.
         if datagram.len() < MAGIC.len() + 1 || datagram[..MAGIC.len()] != MAGIC {
             return Vec::new();
+        }
+        if let Some(login) = PasswordLogin::read(&self.desktop, from, datagram, now) {
+            let checked = login.check(&self.db, now);
+            return self.finish_password_login(from, &login, checked, now);
         }
         let msg = match ClientMsg::decode(datagram) {
             Ok(msg) => msg,
@@ -337,11 +344,16 @@ impl Rendezvous {
                 let out = self.on_auth(from, &signature, platform_name.as_deref(), now);
                 unproven(datagram.len(), out)
             }
-            ClientMsg::HelloPassword { protocol, handle, password, port } => {
-                let login = PasswordLogin { protocol, handle, password, port };
-                let checked = login.check(&self.db);
-                self.finish_password_login(from, &login, checked, now)
+            // As long as its answer, so there is nothing in it for a forged
+            // source. See `wire::msg::ASK_PADDING`.
+            ClientMsg::AskLoginKey { client, .. } => {
+                vec![Outgoing { to: from, msg: self.desktop.offer(from, &client, now) }]
             }
+            // One that was good has been read above.
+            ClientMsg::SealedLogin { .. } => unproven(
+                datagram.len(),
+                vec![Outgoing { to: from, msg: ServerMsg::AuthFail { reason: NOT_FOR_US.into() } }],
+            ),
             ClientMsg::Keepalive { token } => self.on_keepalive(from, &token, now),
             ClientMsg::StillPlaying { token } => {
                 self.on_still_playing(from, &token, Vec::new(), now)
@@ -369,6 +381,37 @@ impl Rendezvous {
 
     fn error(to: SocketAddr, reason: impl Into<String>) -> Vec<Outgoing> {
         vec![Outgoing { to, msg: ServerMsg::Error { reason: reason.into() } }]
+    }
+
+    /// The refusal for a login from an address that has all it may. **Before
+    /// anything is written for it**, so what this bounds is rows as well. The
+    /// login an identity already has there is one it replaces.
+    fn too_many_from(&self, from: SocketAddr, identity: &PlatformId) -> Option<Vec<Outgoing>> {
+        let its_own = self
+            .peers
+            .of(identity)
+            .is_some_and(|p| network_of(p.addr.ip()) == network_of(from.ip()));
+        let others = self.peers.on_network(from.ip()) - usize::from(its_own);
+        (others >= self.max_logins_per_address).then(|| {
+            vec![Outgoing {
+                to: from,
+                msg: ServerMsg::AuthFail {
+                    reason: "too many players are online from your network".into(),
+                },
+            }]
+        })
+    }
+
+    /// The refusal for an address that has logged in too often. **Only once the
+    /// login was good**: before that its source may be forged, and somebody
+    /// else's allowance would be what is spent.
+    fn too_often(to: SocketAddr) -> Vec<Outgoing> {
+        vec![Outgoing {
+            to,
+            msg: ServerMsg::AuthFail {
+                reason: "too many logins from your network; wait a minute".into(),
+            },
+        }]
     }
 
     fn on_hello(
@@ -427,6 +470,9 @@ impl Rendezvous {
                 msg: ServerMsg::AuthFail { reason: "say hello first".into() },
             }];
         };
+        if let Some(refusal) = self.too_many_from(from, &challenge.identity) {
+            return refusal;
+        }
         let bound = match self.db.bound_key(&challenge.identity) {
             Ok(bound) => bound,
             Err(e) => {
@@ -437,7 +483,7 @@ impl Rendezvous {
         let outcome = match challenge.verify(&key, signature, bound.as_ref(), SystemTime::now()) {
             Ok(outcome) => outcome,
             Err(e @ AuthError::KeyMismatch { .. }) => {
-                match self.try_rebind(&challenge, &key, signature) {
+                match self.try_rebind(from, &challenge, &key, signature, now) {
                     Some(outcome) => outcome,
                     None => {
                         tracing::warn!(identity = %challenge.identity, "refused: key mismatch");
@@ -455,6 +501,9 @@ impl Rendezvous {
                 }];
             }
         };
+        if !self.logins.spend(network_of(from.ip()), now) {
+            return Self::too_often(from);
+        }
         // A rebind already wrote its key; only a fresh claim inserts a row. The
         // console is still told `first_claim` after a rebind, so it shows the
         // new fingerprint once -- the old one no longer means anything.
@@ -509,12 +558,18 @@ impl Rendezvous {
     /// `None` means "refuse as a key mismatch".
     fn try_rebind(
         &self,
+        from: SocketAddr,
         challenge: &Challenge,
         key: &PublicKey,
         signature: &[u8; 64],
+        now: Instant,
     ) -> Option<Outcome> {
         // The same check a first claim gets: a mismatch skipped the signature.
         challenge.verify(key, signature, None, SystemTime::now()).ok()?;
+        // Not written for a login that is about to be refused.
+        if !self.logins.has(&network_of(from.ip()), now) {
+            return None;
+        }
         match self.db.rebind_key(&challenge.identity, key) {
             Ok(true) => {
                 tracing::warn!(
@@ -531,8 +586,8 @@ impl Rendezvous {
         }
     }
 
-    /// **The `pc` build's whole login.** No public key, no `Challenge`, no
-    /// separate `Auth` -- the account's password is the credential, checked
+    /// **The end of the `pc` build's login.** No public key and nothing signed
+    /// -- the account's password is the credential, checked
     /// fresh right here exactly as the website checks it, so a wrong guess
     /// costs the same Argon2 verification whether or not the username exists
     /// (`Db::verify_password_login`). A desktop identity's namespace is the
@@ -546,21 +601,19 @@ impl Rendezvous {
         &mut self,
         from: SocketAddr,
         login: &PasswordLogin,
-        checked: anyhow::Result<Option<Account>>,
+        checked: Checked,
         now: Instant,
     ) -> Vec<Outgoing> {
         let protocol = login.protocol;
-        let account = match checked {
-            Ok(Some(account)) => account,
-            Ok(None) => {
+        let (account, port) = match checked {
+            Checked::Right { account, port } => (account, port),
+            Checked::Refused(reason) => {
                 return vec![Outgoing {
                     to: from,
-                    msg: ServerMsg::AuthFail {
-                        reason: "that username and password do not match".into(),
-                    },
+                    msg: ServerMsg::AuthFail { reason: reason.into() },
                 }];
             }
-            Err(e) => {
+            Checked::Failed(e) => {
                 tracing::error!(error = %e, "verifying a pc login");
                 return Self::error(from, "the server could not verify that login");
             }
@@ -570,7 +623,13 @@ impl Rendezvous {
         // so this can never fail.
         let identity = PlatformId::new(Platform::Pc, account.handle.folded())
             .expect("a registered account handle is always a valid pc identity");
-        let port = Port::for_login(Platform::Pc, login.port.as_deref());
+        if let Some(refusal) = self.too_many_from(from, &identity) {
+            return refusal;
+        }
+        if !self.logins.spend(network_of(from.ip()), now) {
+            return Self::too_often(from);
+        }
+        let port = Port::for_login(Platform::Pc, Some(&port));
         let login = match self.db.record_password_login(&identity, account.id, port) {
             Ok(login) => login,
             Err(e) => {
@@ -618,18 +677,10 @@ impl Rendezvous {
     ) -> Vec<Outgoing> {
         let mut token = [0u8; TOKEN_LEN];
         rand::thread_rng().fill_bytes(&mut token);
-        let stale: Vec<[u8; TOKEN_LEN]> = self
-            .peers
-            .iter()
-            .filter(|(_, p)| p.identity == identity)
-            .map(|(token, _)| *token)
-            .collect();
         let mut joined = None;
-        for token in stale {
-            if let Some(mut peer) = self.peers.remove(&token) {
-                Self::flush_playtime(&self.db, &mut peer);
-                joined = joined.or(peer.joined);
-            }
+        if let Some(mut peer) = self.peers.token_of(&identity).and_then(|t| self.peers.remove(&t)) {
+            Self::flush_playtime(&self.db, &mut peer);
+            joined = peer.joined;
         }
         // Its session is reached where it is now, from this moment rather than
         // from its next keepalive.
@@ -732,9 +783,7 @@ impl Rendezvous {
     /// Ends whatever login an identity has, for when the credential behind it
     /// stopped being good. Its seconds are written first.
     pub fn end_login(&mut self, identity: &PlatformId) {
-        let tokens: Vec<[u8; TOKEN_LEN]> =
-            self.peers.iter().filter(|(_, p)| p.identity == *identity).map(|(t, _)| *t).collect();
-        for token in tokens {
+        if let Some(token) = self.peers.token_of(identity) {
             self.leave(&token);
             if let Some(mut peer) = self.peers.remove(&token) {
                 Self::flush_playtime(&self.db, &mut peer);
@@ -908,6 +957,9 @@ impl Rendezvous {
             .directory
             .browsable(game, &identity)
             .into_iter()
+            // No more than are sent: counting the people in one costs a look
+            // at each of its players.
+            .take(MAX_SESSIONS)
             .map(|s| crate::wire::msg::SessionInfo {
                 id: s.id,
                 join_code: s.join_code.clone(),
@@ -954,12 +1006,7 @@ impl Rendezvous {
             Err(e) => return Self::error(from, e.to_string()),
         };
 
-        let Some(host_peer) = self
-            .peers
-            .values()
-            .find(|p| p.identity == session.host)
-            .cloned()
-        else {
+        let Some(host_peer) = self.peers.of(&session.host).cloned() else {
             return Self::error(from, "the host is not connected");
         };
         let guest_name = self.peer(token).map(|p| p.display_name.clone()).unwrap_or_default();
@@ -1086,11 +1133,11 @@ impl Rendezvous {
         let Some(session) = self.directory.get(session_id).cloned() else {
             return Vec::new();
         };
-        let Some((guest_token, guest_addr)) = self
-            .peers
-            .iter()
-            .find(|(_, p)| p.identity == *guest && p.joined == Some(session_id))
-            .map(|(token, p)| (*token, p.addr))
+        let Some(guest_token) = self.peers.token_of(guest) else {
+            return Vec::new();
+        };
+        let Some(guest_addr) =
+            self.peer(&guest_token).filter(|p| p.joined == Some(session_id)).map(|p| p.addr)
         else {
             return Vec::new();
         };
@@ -1116,9 +1163,7 @@ impl Rendezvous {
         if self.relay.get(session_id).is_some_and(|a| a.guest != *guest && !a.is_expired(now)) {
             return refuse(self, "could not reach the host, and its relay is in use");
         }
-        let Some(host_addr) =
-            self.peers.values().find(|p| p.identity == session.host).map(|p| p.addr)
-        else {
+        let Some(host_addr) = self.peers.of(&session.host).map(|p| p.addr) else {
             return refuse(self, "the host is not connected");
         };
         let allocated = self.relay.allocate(
@@ -1132,7 +1177,12 @@ impl Rendezvous {
             Ok((_, host, guest)) => (host, guest),
             Err(e) => {
                 tracing::warn!(session_id, error = %e, "cannot relay");
-                return refuse(self, "could not reach the host, and the relay is full");
+                return refuse(self, match e {
+                    RelayError::AtCapacity => "could not reach the host, and the relay is full",
+                    RelayError::TooManyFromOne => {
+                        "could not reach the host, and too many relayed games share its address or yours"
+                    }
+                });
             }
         };
 
@@ -1272,15 +1322,20 @@ impl Rendezvous {
         }
         // The place in a session goes with the login. **Not the relay**: that
         // has an idle clock of its own, and a game still crossing it is a game.
-        let directory = &mut self.directory;
-        self.peers.retain(|_, p| {
-            let here = now.duration_since(p.last_seen) <= PEER_TIMEOUT;
-            if let (false, Some(session)) = (here, p.joined) {
-                directory.remove_player(session, &p.identity);
+        let gone: Vec<[u8; TOKEN_LEN]> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.last_seen) > PEER_TIMEOUT)
+            .map(|(token, _)| *token)
+            .collect();
+        for token in gone {
+            if let Some(Peer { identity, joined: Some(session), .. }) = self.peers.remove(&token) {
+                self.directory.remove_player(session, &identity);
             }
-            here
-        });
+        }
         self.challenges.sweep(now);
+        self.logins.sweep(now);
+        self.desktop.sweep(now);
         self.directory.sweep(now);
         self.relay.sweep(now);
 

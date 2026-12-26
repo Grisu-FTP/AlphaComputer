@@ -239,7 +239,7 @@ Three consequences fall out of identity and account being the same thing here:
   login -- there is nothing bound to show a player, and `identity.public_key`
   is `NULL` for every `pc` row in the database, deliberately, rather than a
   filler value that would look like a credential to something reading the
-  column later. Protocol 5.
+  column later.
 - **No key is ever taken for one.** A `Hello` naming a `pc:` identity is refused,
   and a password login clears whatever `public_key` the row has. It was not
   always so: a key could be staked for anybody's handle, and was then a login
@@ -314,13 +314,47 @@ cost, so raising the cost later does not invalidate existing hashes.
 - **Argon2 runs only in `password::Gate`**: off the threads that serve everything
   else, with no lock held, two at a time and 32 in line. It is slow on purpose,
   so anybody who can ask for it could otherwise stop the server with it. Past
-  that the website says it is busy and the console port says nothing.
+  that the website says it is busy and the console port says nothing. **On the
+  console port each address has one place** (an IPv6 /56 is one address), and only
+  one that has shown it is there gets that.
+- **On the console port wrong passwords are counted**: ten from one address and then
+  one every 30 s; a hundred for one account from everywhere, then one every 10 s.
+  The second does not count an address that has signed in to that account before,
+  or anybody could keep its owner out by guessing. That memory is lost in a
+  restart. The website cannot tell addresses apart and leaves this to its proxy
+  ([deployment.md](deployment.md)).
 - A stored hash that will not parse returns `false` rather than erroring: a
   corrupt row fails closed.
 
 Email is optional, folded to lowercase, unique among the addresses that are set
 (a partial index, so any number of accounts may have none), and **nothing is sent
 to it yet**. It exists so password recovery has somewhere to go when it is built.
+
+### The encrypted login
+
+A desktop build's password crosses the open internet over UDP, and is the same one
+that opens the website. `identity::sealed` encrypts it; the bytes are in
+[protocol.md](protocol.md#pc-a-password-instead-of-a-key). What it is for:
+
+- **Somebody listening** gets nothing, not the length of the password either.
+- **Somebody in between** can only answer with a key that is not this server's.
+  Encryption alone does not stop them, so the client has to remember the server's
+  lasting key from its first login and refuse another. **The first login is on
+  trust**, like an identity's first claim here.
+- **Somebody who gets the database later** cannot read logins they recorded: half
+  of every key comes from one that is thrown away after four minutes.
+- **Somebody forging sources** does not get as far as a password check. The cookie
+  has to be sent back, and it was sent to the address that was claimed.
+
+The lasting key is in the database (`server_secret`). **Losing it has every desktop
+build refuse this server** until its player removes the old one, which is one more
+reason for the backup.
+
+What it does not do: only the login is encrypted. The token in `AuthOk` and
+everything after it are in the clear, for a desktop as for a console, so somebody
+on the same network can still act as that login **while it lasts**. They do not get
+the password, and so neither the account nor the next login. The consoles' own
+login has no secret in it to encrypt: it is a signature.
 
 ### Link codes
 
@@ -439,18 +473,20 @@ console moving to a second account cannot carry hours the first has counted.
 ## Threats deliberately not addressed
 
 - **A player sharing their own key.** They may; it is their identity.
-- **One person holding many identities.** TOFU alone does not prevent sybils. If
+- **One person holding many identities.** TOFU alone does not prevent sybils;
+  `max_logins_per_address` only bounds how many are online from one place. If
   it becomes a problem the answer is invite codes, not console secrets — a
   closed registration needs no attestation and actually works.
 - **A compromised server.** It can lie about who anyone is. Nothing here is
   end-to-end between consoles.
-- **Online password guessing.** There is no rate limit on `/login`, and no
+- **Online password guessing on the website.** This server has no rate limit on
+  `/login` -- its proxy has to -- and there are no
   strength rules, so a player who picks `1234` is guessable in four tries.
   Argon2 makes each attempt cost real memory and time, which slows a remote
   attacker but does not stop one. **This is a deliberate trade** — the audience
   is a small community and being nagged about password strength was judged worse
-  than the risk — but it means a per-address throttle on `/login` is now the most
-  valuable thing still missing. An account is worth a display name and a session
+  than the risk — but it means the proxy's limit in
+  [deployment.md](deployment.md) is not optional on a public server. An account is worth a display name and a session
   list; it is not worth money, and it holds no world data. A world shared on the
   transfer port belongs to the console's login rather than the account, and is
   gone when that login is.

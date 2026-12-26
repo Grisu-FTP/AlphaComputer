@@ -1,19 +1,21 @@
 //! One TCP connection on the transfer port: an upload, a download or a stop.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::time::timeout;
 
 use super::frame::{self, kind, FrameError, Request, DOWNLOAD_CHUNK, MAGIC, MAX_FRAME, TRANSFER_PROTOCOL};
-use super::store::{network_of, Store, Transfer};
+use super::store::{Store, Transfer};
 use crate::db::{Db, StatColumn};
 use crate::identity::platform_id::PlatformId;
+use crate::net::network_of;
 use crate::rendezvous::server::Rendezvous;
 use crate::wire::msg::TOKEN_LEN;
 
@@ -25,6 +27,13 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// bytes or waiting on an upload that this timeout will finish one way or the
 /// other.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// **The least an upload may bring**, over each step of this long. A share is
+/// one of few, and without a floor a byte every [`IDLE_TIMEOUT`] would hold one.
+/// Some 9 KB/s, which is well under what the slowest console sends, and a world
+/// that is all here within the first step is never held to it.
+pub const UPLOAD_STEP: Duration = Duration::from_secs(2 * 60);
+pub const UPLOAD_MIN_BYTES: u64 = 1 << 20;
 
 /// A download whose console will not take a frame for this long is dropped,
 /// so a stalled reader does not hold a slot forever.
@@ -66,6 +75,7 @@ impl Service {
             }
         }
         self.store.sweep_lingering(now);
+        self.store.sweep_idle(now);
     }
 }
 
@@ -83,39 +93,60 @@ const MAX_WAITING_PER_ADDRESS: usize = 8;
 const MAX_REQUEST: usize = 256;
 
 #[derive(Default)]
-struct Waiting(Mutex<HashMap<IpAddr, usize>>);
+struct Waiting(Mutex<WaitingLine>);
+
+#[derive(Default)]
+struct WaitingLine {
+    /// By arrival. The sender goes with the entry, which is what tells a
+    /// connection that its place went to another.
+    places: BTreeMap<u64, (IpAddr, oneshot::Sender<()>)>,
+    next: u64,
+}
 
 /// A place among them, given back on drop.
 struct WaitingPlace {
     waiting: Arc<Waiting>,
-    from: IpAddr,
+    number: u64,
 }
 
 impl Waiting {
-    fn enter(self: &Arc<Self>, from: IpAddr) -> Option<WaitingPlace> {
+    /// The place, and what resolves when it is taken away again.
+    ///
+    /// **A full line makes room rather than turning anybody away.** A console
+    /// says what it wants as soon as it is connected, so what has waited is what
+    /// is not one. The place comes from whoever has the most, and from the
+    /// oldest among those: a console with one is not what goes while somebody
+    /// with eight is there.
+    fn enter(self: &Arc<Self>, from: IpAddr) -> Option<(WaitingPlace, oneshot::Receiver<()>)> {
         let from = network_of(from);
-        let mut map = self.0.lock().expect("transfer waiting mutex poisoned");
-        if map.values().sum::<usize>() >= MAX_WAITING {
+        let mut line = self.0.lock().expect("transfer waiting mutex poisoned");
+        let mut held: HashMap<IpAddr, usize> = HashMap::new();
+        for (network, _) in line.places.values() {
+            *held.entry(*network).or_default() += 1;
+        }
+        if held.get(&from).is_some_and(|n| *n >= MAX_WAITING_PER_ADDRESS) {
             return None;
         }
-        let n = map.entry(from).or_default();
-        if *n >= MAX_WAITING_PER_ADDRESS {
-            return None;
+        if line.places.len() >= MAX_WAITING {
+            let goes = line
+                .places
+                .iter()
+                .max_by_key(|(number, (network, _))| (held[network], Reverse(**number)))
+                .map(|(number, _)| *number)?;
+            line.places.remove(&goes);
         }
-        *n += 1;
-        Some(WaitingPlace { waiting: Arc::clone(self), from })
+        let number = line.next;
+        line.next += 1;
+        let (keep, taken) = oneshot::channel();
+        line.places.insert(number, (from, keep));
+        Some((WaitingPlace { waiting: Arc::clone(self), number }, taken))
     }
 }
 
 impl Drop for WaitingPlace {
     fn drop(&mut self) {
-        let mut map = self.waiting.0.lock().expect("transfer waiting mutex poisoned");
-        if let Some(n) = map.get_mut(&self.from) {
-            *n -= 1;
-            if *n == 0 {
-                map.remove(&self.from);
-            }
-        }
+        let mut line = self.waiting.0.lock().expect("transfer waiting mutex poisoned");
+        line.places.remove(&self.number);
     }
 }
 
@@ -138,14 +169,14 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) {
                 continue;
             }
         };
-        let Some(place) = waiting.enter(from.ip()) else {
+        let Some((place, taken)) = waiting.enter(from.ip()) else {
             tracing::debug!(%from, "too many connections waiting; closing");
             continue;
         };
         let service = Arc::clone(&service);
         let permits = Arc::clone(&permits);
         tokio::spawn(async move {
-            if let Err(e) = handle(stream, from.ip(), &service, place, &permits).await {
+            if let Err(e) = handle(stream, from.ip(), &service, place, taken, &permits).await {
                 tracing::debug!(%from, error = %e, "transfer connection");
             }
         });
@@ -157,11 +188,15 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     from: IpAddr,
     service: &Service,
     place: WaitingPlace,
+    taken: oneshot::Receiver<()>,
     permits: &Semaphore,
 ) -> Result<(), FrameError> {
     // **One clock for the whole request**, refusals included, so a connection
     // cannot stretch it by sending a byte at a time.
-    let opened = timeout(HELLO_TIMEOUT, open(&mut stream, service)).await;
+    let opened = tokio::select! {
+        opened = timeout(HELLO_TIMEOUT, open(&mut stream, service)) => opened,
+        _ = taken => return Ok(()),
+    };
     let Ok(Some((request, token, identity))) = opened.unwrap_or(Ok(None)) else {
         return Ok(());
     };
@@ -176,7 +211,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         Request::Upload { world_name, .. } => {
             upload(&mut stream, service, token, identity, from, &world_name, &mut buf).await
         }
-        Request::Download { code, .. } => download(&mut stream, service, &code, &mut buf).await,
+        Request::Download { code, .. } => download(&mut stream, service, from, &code, &mut buf).await,
         Request::Stop { .. } => {
             service.store.end_owned_by(&token, "its owner stopped sharing it");
             frame::write_frame(&mut stream, kind::STOPPED, &[]).await?;
@@ -296,6 +331,7 @@ async fn receive<S: AsyncRead + Unpin>(
     buf: &mut [u8],
 ) -> Result<u64, String> {
     let mut written = 0u64;
+    let mut step = (tokio::time::Instant::now(), 0u64);
     loop {
         let (kind, payload) = match timeout(IDLE_TIMEOUT, frame::read_frame(stream, buf)).await {
             Err(_) => return Err("the upload stalled".into()),
@@ -328,6 +364,12 @@ async fn receive<S: AsyncRead + Unpin>(
                 }
                 written = next;
                 transfer.advance(written);
+                if step.0.elapsed() >= UPLOAD_STEP {
+                    if written - step.1 < UPLOAD_MIN_BYTES {
+                        return Err("the upload was too slow".into());
+                    }
+                    step = (tokio::time::Instant::now(), written);
+                }
             }
             kind::END => {
                 let total = frame::decode_u64(payload).map_err(|e| e.to_string())?;
@@ -344,12 +386,16 @@ async fn receive<S: AsyncRead + Unpin>(
 async fn download<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     service: &Service,
+    from: IpAddr,
     code: &str,
     buf: &mut [u8],
 ) -> Result<(), FrameError> {
     const NOT_FOUND: &str = "no world is being shared with that code";
     let Some(transfer) = service.store.find(code) else {
         return refuse(stream, NOT_FOUND).await;
+    };
+    let Some(_place) = service.store.download_from(from) else {
+        return refuse(stream, "too many downloads are running from your network").await;
     };
     let Some(_slot) = transfer.try_download(service.store.limits().max_downloads) else {
         return refuse(stream, "too many consoles are downloading this world; try again shortly")
@@ -384,6 +430,7 @@ async fn download<S: AsyncRead + AsyncWrite + Unpin>(
         }
         if now.complete {
             frame::write_frame(stream, kind::END, &frame::u64_payload(sent)).await?;
+            transfer.used(Instant::now());
             let _ = service.db.bump_stat(&transfer.owner, StatColumn::WorldsSent, 1);
             return Ok(());
         }
@@ -395,5 +442,91 @@ async fn download<S: AsyncRead + AsyncWrite + Unpin>(
         if progress.changed().await.is_err() {
             return refuse(stream, "the world is no longer shared").await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::platform_id::Platform;
+    use crate::transfer::Limits;
+
+    fn ip(n: u32) -> IpAddr {
+        IpAddr::from(n.to_be_bytes())
+    }
+
+    /// Thirty-two addresses that say nothing used to be all it took.
+    #[test]
+    fn a_full_line_of_silent_connections_makes_room_for_a_console() {
+        let waiting = Arc::new(Waiting::default());
+        // The console was there first, so it is not only age that decides.
+        let (_console, mut kept) = waiting.enter(ip(1)).unwrap();
+        let mut silent = Vec::new();
+        for n in 0..MAX_WAITING as u32 - 1 {
+            silent.push(waiting.enter(ip(100 + n / MAX_WAITING_PER_ADDRESS as u32)).unwrap());
+        }
+        let _late = waiting.enter(ip(2)).expect("room is made");
+        assert!(silent[0].1.try_recv().is_err_and(|e| e == oneshot::error::TryRecvError::Closed));
+        assert!(kept.try_recv().is_err_and(|e| e == oneshot::error::TryRecvError::Empty));
+        assert_eq!(waiting.0.lock().unwrap().places.len(), MAX_WAITING);
+
+        // A place that was taken is not given back a second time.
+        silent.clear();
+        assert_eq!(waiting.0.lock().unwrap().places.len(), 2);
+    }
+
+    /// An upload of `frame` bytes every `every`, on a clock that skips the wait.
+    async fn upload_at(frame: usize, every: Duration, frames: usize) -> Result<u64, String> {
+        let mut n = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut n);
+        let dir = std::env::temp_dir().join(format!("ac-conn-{}", hex::encode(n)));
+        let limits = Limits {
+            max_transfers: 1,
+            max_bytes: 1 << 30,
+            max_downloads: 1,
+            max_per_address: 1,
+            max_downloads_per_address: 1,
+            max_idle: None,
+        };
+        let store = Store::open(&dir, limits).unwrap();
+        let owner = PlatformId::new(Platform::Pc, "grisu").unwrap();
+        let transfer = store.begin([1; TOKEN_LEN], owner, ip(1), "W").unwrap();
+        let file = tokio::fs::File::create(&transfer.path).await.unwrap();
+        let (mut console, mut server) = tokio::io::duplex(MAX_FRAME * 2);
+        let sending = tokio::spawn(async move {
+            let data = vec![7u8; frame];
+            for _ in 0..frames {
+                tokio::time::sleep(every).await;
+                if frame::write_frame(&mut console, kind::DATA, &data).await.is_err() {
+                    return;
+                }
+            }
+            let total = frame::u64_payload((frame * frames) as u64);
+            let _ = frame::write_frame(&mut console, kind::END, &total).await;
+        });
+        let mut buf = vec![0u8; MAX_FRAME];
+        let got = receive(&mut server, &transfer, file, limits.max_bytes, &mut buf).await;
+        drop(server);
+        sending.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        got
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_cannot_hold_a_share_with_a_byte_now_and_then() {
+        let got = upload_at(1, Duration::from_secs(29), 100).await;
+        assert_eq!(got, Err("the upload was too slow".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_console_still_gets_its_world_up() {
+        // Ten minutes at 16 KB/s.
+        let got = upload_at(16 << 10, Duration::from_secs(1), 600).await;
+        assert_eq!(got, Ok(600 * (16 << 10)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_small_world_is_not_held_to_a_rate() {
+        assert_eq!(upload_at(100, Duration::from_secs(10), 11).await, Ok(1100));
     }
 }

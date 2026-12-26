@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use rand::RngCore;
 
 use crate::identity::platform_id::PlatformId;
+use crate::net::network_of;
 use crate::wire::msg::TOKEN_LEN;
 
 /// An allocation with no traffic for this long is released. A live session
@@ -32,6 +33,19 @@ pub const MAX_LIFETIME: Duration = Duration::from_secs(6 * 60 * 60);
 /// chunk-heavy at join and quiet afterwards; this is generous for an evening
 /// and still bounds what one pair can cost.
 pub const DEFAULT_BYTE_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+
+/// How many relays one address may be an end of. **Any two logins can have one
+/// for the asking**, by saying their punch failed, and there are few: it is the
+/// players behind carrier-grade NAT who then cannot connect at all.
+pub const MAX_PER_ADDRESS: usize = 4;
+
+/// What one allocation may carry a second, both ways together. **Not less than a
+/// console sends**: AlphaCore's link lets twelve datagrams go a frame, a megabyte
+/// a second at 60, and what is dropped here is sent again.
+pub const BYTES_PER_SECOND: u64 = 1 << 20;
+
+/// How far ahead of that rate it may run for a moment.
+const RATE_BURST: Duration = Duration::from_secs(2);
 
 /// Payloads above this are not plausible console traffic and are dropped
 /// without being forwarded.
@@ -63,6 +77,8 @@ pub enum DropReason {
     PeerUnknown,
     /// Over the byte budget.
     BudgetSpent,
+    /// Faster than one allocation may be.
+    TooFast,
     /// Too short to contain a token, or a payload larger than any console sends.
     Malformed,
     /// The allocation has expired.
@@ -97,6 +113,8 @@ pub struct Allocation {
     pub guest_addr: Option<SocketAddr>,
     pub bytes: u64,
     pub budget: u64,
+    /// When what it has carried is paid for, at the rate it is allowed.
+    paid_until: Instant,
     pub created: Instant,
     pub last_activity: Instant,
 }
@@ -137,6 +155,8 @@ pub struct Relay {
     /// bytes handed only to the two consoles that were introduced.
     tokens: HashMap<[u8; TOKEN_LEN], (u64, Side)>,
     capacity: usize,
+    max_per_address: usize,
+    bytes_per_second: u64,
     pub stats: Stats,
 }
 
@@ -144,6 +164,8 @@ pub struct Relay {
 pub enum RelayError {
     #[error("the relay is at capacity")]
     AtCapacity,
+    #[error("one address has as many relays as it may")]
+    TooManyFromOne,
 }
 
 impl Relay {
@@ -152,8 +174,26 @@ impl Relay {
             allocations: HashMap::new(),
             tokens: HashMap::new(),
             capacity,
+            max_per_address: MAX_PER_ADDRESS,
+            bytes_per_second: BYTES_PER_SECOND,
             stats: Stats::default(),
         }
+    }
+
+    pub fn set_limits(&mut self, max_per_address: usize, bytes_per_second: u64) {
+        self.max_per_address = max_per_address;
+        self.bytes_per_second = bytes_per_second.max(1);
+    }
+
+    /// Whether `ip` is an end of as many as it may be, `except` apart.
+    fn has_its_share(&self, ip: IpAddr, except: u64) -> bool {
+        let network = network_of(ip);
+        let its_own = self
+            .allocations
+            .values()
+            .filter(|a| a.session_id != except)
+            .filter(|a| network_of(a.host_ip) == network || network_of(a.guest_ip) == network);
+        its_own.count() >= self.max_per_address
     }
 
     pub fn len(&self) -> usize {
@@ -183,6 +223,9 @@ impl Relay {
         if self.allocations.len() >= self.capacity {
             return Err(RelayError::AtCapacity);
         }
+        if [host_ip, guest_ip].into_iter().any(|ip| self.has_its_share(ip, session_id)) {
+            return Err(RelayError::TooManyFromOne);
+        }
         let mut rng = rand::thread_rng();
         let mut host_token = [0u8; TOKEN_LEN];
         let mut guest_token = [0u8; TOKEN_LEN];
@@ -204,6 +247,7 @@ impl Relay {
                 guest_addr: None,
                 bytes: 0,
                 budget: DEFAULT_BYTE_BUDGET,
+                paid_until: now,
                 created: now,
                 last_activity: now,
             },
@@ -273,6 +317,13 @@ impl Relay {
         };
 
         let len = datagram.len() - TOKEN_LEN;
+        let paid_until = alloc.paid_until.max(now);
+        if paid_until.duration_since(now) > RATE_BURST {
+            self.stats.dropped_other += 1;
+            return Action::Drop(DropReason::TooFast);
+        }
+        alloc.paid_until =
+            paid_until + Duration::from_nanos(len as u64 * 1_000_000_000 / self.bytes_per_second);
         alloc.bytes += len as u64;
         self.stats.forwarded += 1;
         self.stats.bytes += len as u64;
@@ -281,13 +332,24 @@ impl Relay {
 
     /// One side has logged in from somewhere else. What was learned there is
     /// forgotten with it, so nothing more is sent to the address it left.
+    ///
+    /// **An address it moves to counts it like any other**, and one with its
+    /// share already ends it: two addresses could otherwise take every relay by
+    /// getting them at one and moving them to the other.
     pub fn move_side(&mut self, session_id: u64, side: Side, ip: IpAddr) {
-        let Some(alloc) = self.allocations.get_mut(&session_id) else {
+        let Some(alloc) = self.allocations.get(&session_id) else {
             return;
         };
         if alloc.ip(side) == ip {
             return;
         }
+        if self.has_its_share(ip, session_id) {
+            self.release(session_id);
+            return;
+        }
+        let Some(alloc) = self.allocations.get_mut(&session_id) else {
+            return;
+        };
         match side {
             Side::Host => (alloc.host_ip, alloc.host_addr) = (ip, None),
             Side::Guest => (alloc.guest_ip, alloc.guest_addr) = (ip, None),
@@ -491,5 +553,56 @@ mod tests {
         allocate(&mut relay, 1, now).unwrap();
         allocate(&mut relay, 2, now).unwrap();
         assert_eq!(allocate(&mut relay, 3, now).map(|_| ()), Err(RelayError::AtCapacity));
+    }
+
+    /// Any two logins can have a relay by saying their punch failed.
+    #[test]
+    fn one_address_cannot_hold_every_relay() {
+        let now = Instant::now();
+        let mut relay = Relay::new(64);
+        let ip = |s: &str| addr(&format!("{s}:0")).ip();
+        let (a, b, c) = (ip("198.51.100.1"), ip("198.51.100.2"), ip("198.51.100.3"));
+        let get = |relay: &mut Relay, id: u64, host, guest| {
+            let who = "wiiu:0123456789".parse().unwrap();
+            relay.allocate(id, host, who, guest, now).map(|_| ())
+        };
+        for id in 0..MAX_PER_ADDRESS as u64 {
+            get(&mut relay, id, a, a).unwrap();
+        }
+        assert_eq!(get(&mut relay, 10, a, b), Err(RelayError::TooManyFromOne));
+        assert_eq!(get(&mut relay, 10, b, a), Err(RelayError::TooManyFromOne));
+        // Asking again for one it has is not one more.
+        get(&mut relay, 0, a, a).unwrap();
+        get(&mut relay, 10, b, c).unwrap();
+
+        // Nor by getting them somewhere else and moving them there.
+        for id in 11..14 {
+            get(&mut relay, id, b, c).unwrap();
+        }
+        relay.move_side(11, Side::Host, a);
+        assert!(relay.get(11).is_none());
+        assert_eq!(relay.tokens.len(), relay.len() * 2);
+    }
+
+    #[test]
+    fn one_relay_cannot_take_the_whole_line() {
+        let now = Instant::now();
+        let mut relay = Relay::new(8);
+        let (_, host_token, guest_token) = allocate(&mut relay, 1, now).unwrap();
+        let (host, guest) = (addr("203.0.113.1:5000"), addr("198.51.100.2:6000"));
+        relay.handle(guest, &packet(&guest_token, b"x"), now);
+        let full = packet(&host_token, &[0; MAX_PAYLOAD]);
+        let mut send = |at: Instant| matches!(relay.handle(host, &full, at), Action::Forward { .. });
+
+        // A console's own pace, twelve datagrams a frame at 60, for a minute.
+        let frame = Duration::from_micros(16_667);
+        let sent = (0..3600).flat_map(|n| [n; 12]).filter(|n| send(now + frame * *n)).count();
+        assert!(sent * 100 >= 3600 * 12 * 99, "only {sent} of {} crossed", 3600 * 12);
+
+        // And as fast as they come, for ten seconds.
+        let later = now + Duration::from_secs(120);
+        let sent = (0..100_000u32).filter(|n| send(later + Duration::from_micros(100) * *n)).count();
+        let most = BYTES_PER_SECOND as usize * 13;
+        assert!(sent * MAX_PAYLOAD < most, "{} bytes in ten seconds", sent * MAX_PAYLOAD);
     }
 }

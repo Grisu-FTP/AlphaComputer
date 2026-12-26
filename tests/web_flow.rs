@@ -19,7 +19,7 @@ use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::web::linkcode;
 use alphacomputer::web::routes::{router, WebState};
 use alphacomputer::wire::msg::{Beside, ClientMsg, ServerMsg};
-use alphacomputer::wire::PROTOCOL;
+use alphacomputer::identity::sealed;
 
 struct Site {
     app: Router,
@@ -569,13 +569,9 @@ async fn a_profile_shows_who_is_playing_beside_the_player_while_they_do() {
         let now = std::time::Instant::now();
         site.rendezvous.lock().unwrap().handle(from, &msg.encode().unwrap(), now).remove(0).msg
     };
-    let hello = ClientMsg::HelloPassword {
-        protocol: PROTOCOL,
-        handle: "Grisu".into(),
-        password: "a good long password".into(),
-        port: Some("alphax64".into()),
-    };
-    let ServerMsg::AuthOk { token, .. } = send(hello) else { panic!("the login is good") };
+    let key = send(sealed::ask(&[7; 32]));
+    let hello = sealed::answer(&[7; 32], &key, "Grisu", "a good long password", "alphax64");
+    let ServerMsg::AuthOk { token, .. } = send(hello.unwrap()) else { panic!("the login is good") };
     let (_, body, _) = site.get("/me", Some(&owner)).await;
     assert!(!body.contains("Playing now"), "logged in is not playing: {body}");
 

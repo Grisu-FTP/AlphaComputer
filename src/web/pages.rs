@@ -370,10 +370,7 @@ pub fn profile(
 <tr><th>Sessions joined</th><td class="num">{}</td></tr>
 <tr><th>Connected directly</th><td class="num">{direct}</td></tr>
 <tr><th>Hours played</th><td class="num">{hours}</td></tr>
-</table></div>
-<p class="tag">Hours are counted by the server while a console says it is in a
-world, from the server's own clock &mdash; never from a number a console reports
-about itself. A console you have unlinked keeps the hours it played.</p>"#,
+</table></div>"#,
         total.sessions_hosted,
         total.sessions_joined,
         hours = hours(seconds_played),

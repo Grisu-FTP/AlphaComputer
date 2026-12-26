@@ -29,7 +29,10 @@ relay_addr      = "0.0.0.0:7718"
 web_addr        = "127.0.0.1:8080"
 database        = "/var/lib/alphacomputer/alphacomputer.db"
 max_sessions    = 512
+max_logins_per_address = 32
 max_relays      = 64
+max_relays_per_address = 4
+max_relay_bytes_per_second = 1048576
 relay_enabled   = true
 
 transfer_addr   = "0.0.0.0:7719"
@@ -42,6 +45,14 @@ relay_public_addr = "203.0.113.10:7718"
 
 **An unknown key is a hard error**, so a typo stops the server rather than being
 silently ignored.
+
+**The per-address limits need to see real addresses.** `max_logins_per_address`,
+`max_relays_per_address`,
+`max_transfers_per_address` and `max_downloads_per_address` count what the
+sockets say, so behind something that rewrites sources -- Docker's userland
+proxy, a NAT that masquerades inbound traffic -- every player is one address and
+these have to be raised. **Do not run it like that with desktop players**: wrong
+passwords are counted by address too, and one person's would be everybody's.
 
 If `relay_enabled` is true and `relay_public_addr` is unset, the server warns at
 startup and every fallback fails — consoles behind carrier-grade NAT will not
@@ -104,14 +115,20 @@ server do it in nginx:
 
 ```nginx
 # in http {}
-limit_req_zone $binary_remote_addr zone=ac_forms:10m rate=30r/m;
+limit_req_zone $binary_remote_addr zone=ac_forms:10m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=ac_waiting:10m;
 
 # in server {}, with the proxy_* lines above
-location ~ ^/(login|register|settings/link) {
+location ~ ^/(login|register|settings/(link|password)) {
     limit_req zone=ac_forms burst=10 nodelay;
+    limit_conn ac_waiting 2;
     ...
 }
 ```
+
+`limit_conn` is what keeps one address from taking the website's whole line for
+password checks, which is 32 long. The control port keeps to one each by itself.
+Both zones count single IPv6 addresses, of which one subscriber has plenty.
 
 ## The unit's hardening
 
@@ -160,7 +177,9 @@ One SQLite file. `sqlite3 alphacomputer.db ".backup out.db"` while running — d
 not copy the file directly, WAL mode makes that unsafe.
 
 Losing it loses every TOFU binding, which means every identity becomes claimable
-again. **It is the one piece of state worth backing up.**
+again, and the key desktop builds know this server by, so they refuse it. **It is
+the one piece of state worth backing up**, and a copy has that key in it: keep it
+as private as the server.
 
 ## Capacity
 

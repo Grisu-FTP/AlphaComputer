@@ -13,8 +13,20 @@ database = "/var/lib/alphacomputer/alphacomputer.db"
 
 max_sessions = 512
 
+# Consoles logged in at once from one address (an IPv6 /56), so that one person
+# cannot fill the session list. Raise it if many players share one public
+# address, or if this server sees them all as one (a NAT or proxy in front).
+max_logins_per_address = 32
+
 # The bandwidth dial: how many relayed pairs may run at once.
 max_relays = 64
+
+# Relays one address may be an end of, so that one person cannot hold them all.
+max_relays_per_address = 4
+
+# What one relayed pair may move a second. A console's link sends about a megabyte
+# at most, and less than that here holds it up.
+max_relay_bytes_per_second = 1048576
 
 # Set false to run as a pure introducer. Consoles behind carrier-grade NAT will
 # then fail to connect at all, which is the trade being made.
@@ -41,3 +53,10 @@ max_downloads_per_transfer = 8
 # Worlds shared at once from one address, so that one person with many logins
 # cannot take every share. Raise it if many players share one public address.
 max_transfers_per_address = 4
+
+# Downloads running at once from one address, of any worlds. The same advice.
+max_downloads_per_address = 8
+
+# A finished world nobody has downloaded for this many minutes stops being
+# shared. 0 keeps it for as long as its owner is online.
+max_transfer_idle_minutes = 15

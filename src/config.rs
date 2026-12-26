@@ -6,6 +6,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::relay;
+use crate::rendezvous::server::MAX_LOGINS_PER_ADDRESS;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -22,9 +25,18 @@ pub struct Config {
     /// How many relayed pairs may run at once. **This is the bandwidth dial** --
     /// each one can move real traffic.
     pub max_relays: usize,
+    /// How many relays one address may be an end of at the same time.
+    pub max_relays_per_address: usize,
+    /// What one relayed pair may move a second, both ways together. Below a
+    /// megabyte it holds up a console that is sending a world.
+    pub max_relay_bytes_per_second: u64,
     /// Set false to run as a pure introducer. Consoles behind carrier-grade NAT
     /// will then fail to connect at all, which is the trade being made.
     pub relay_enabled: bool,
+    /// How many consoles may be logged in from one address (an IPv6 /56) at the
+    /// same time. Raise it if many players reach this server through one
+    /// address, as they all do behind a NAT or proxy of its own.
+    pub max_logins_per_address: usize,
     /// Public address consoles should send relay traffic to. Needed when the
     /// server is behind its own NAT and cannot infer it.
     pub relay_public_addr: Option<SocketAddr>,
@@ -46,6 +58,11 @@ pub struct Config {
     /// keeps one person from holding every share**: a login costs a key pair,
     /// an address does not come so easily.
     pub max_transfers_per_address: usize,
+    /// How many downloads one address may have running, of any worlds.
+    pub max_downloads_per_address: usize,
+    /// How many minutes a finished world stays shared with nobody downloading
+    /// it. 0 is for as long as its owner is online.
+    pub max_transfer_idle_minutes: u32,
 }
 
 impl Default for Config {
@@ -57,7 +74,10 @@ impl Default for Config {
             database: "alphacomputer.db".into(),
             max_sessions: 512,
             max_relays: 64,
+            max_relays_per_address: relay::MAX_PER_ADDRESS,
+            max_relay_bytes_per_second: relay::BYTES_PER_SECOND,
             relay_enabled: true,
+            max_logins_per_address: MAX_LOGINS_PER_ADDRESS,
             relay_public_addr: None,
             transfer_enabled: true,
             transfer_addr: "0.0.0.0:7719".parse().expect("valid"),
@@ -66,6 +86,8 @@ impl Default for Config {
             max_transfer_bytes: 256 << 20,
             max_downloads_per_transfer: 8,
             max_transfers_per_address: 4,
+            max_downloads_per_address: 8,
+            max_transfer_idle_minutes: 15,
         }
     }
 }

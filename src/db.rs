@@ -65,10 +65,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 9,
         sql: include_str!("../migrations/0009_pc_has_no_key.sql"),
     },
+    Migration {
+        version: 10,
+        sql: include_str!("../migrations/0010_login_key.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
 
 /// Applies whatever is missing.
 ///
@@ -225,6 +229,23 @@ impl Db {
             .context("enabling foreign keys")?;
         migrate(&conn).context("applying the schema")?;
         Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    /// The secret half of the key passwords are encrypted to, made the first time
+    /// it is asked for. See `identity::sealed`.
+    pub fn login_secret(&self) -> Result<[u8; 32]> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO server_secret (name, value) VALUES ('login', ?1)
+                 ON CONFLICT DO NOTHING",
+                params![rand::random::<[u8; 32]>().as_slice()],
+            )?;
+            Ok(conn.query_row(
+                "SELECT value FROM server_secret WHERE name = 'login'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     /// The schema version this file is at. For tests and for `--version`-style

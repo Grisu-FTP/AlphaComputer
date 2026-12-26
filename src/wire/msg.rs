@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use super::codec::{Reader, WireError, Writer};
-use super::{MAX_DATAGRAM, OLDEST_PROTOCOL, PORT_SINCE, PROTOCOL};
+use super::{MAX_DATAGRAM, OLDEST_PROTOCOL, PORT_SINCE, PROTOCOL, SEALED_SINCE};
 
 pub const MAX_NAME: usize = 32;
 pub const MAX_ID: usize = 64;
@@ -22,6 +22,16 @@ pub const MAX_ACCOUNT_CONSOLES: usize = 16;
 /// A player typing more than this into a game client is not the case this
 /// bound is for.
 pub const MAX_PASSWORD: usize = 128;
+/// What a `LoginKey` hands out and a `SealedLogin` brings back.
+pub const COOKIE_LEN: usize = 16;
+/// The encrypted part of a `SealedLogin`: a handle, a password and a port at their
+/// longest, filled up to 200, and the 16 bytes that show it was not touched.
+/// **One size for all of them.** See `identity::sealed`.
+pub const SEALED_LEN: usize = 200 + SEALED_OVERHEAD;
+pub const SEALED_OVERHEAD: usize = 16;
+/// Zeroes at the end of an `AskLoginKey`, which make it as long as its answer: it
+/// is answered to whatever address it says it came from.
+const ASK_PADDING: usize = 46;
 /// The players one console may name beside its first. A console seats three at
 /// most today; the rest is room for a port that seats more.
 pub const MAX_BESIDE: usize = 8;
@@ -34,11 +44,15 @@ pub enum MsgId {
     Auth = 0x03,
     AuthOk = 0x04,
     AuthFail = 0x05,
-    /// The `pc` build's login. **No Ed25519 key, no challenge round trip**: a
-    /// desktop identity has nothing else to stake, so its account's password
-    /// is checked fresh right here, the same way the website does it. Protocol
-    /// 5. See `docs/identity.md`.
-    HelloPassword = 0x06,
+    // 0x06 was `HelloPassword`, protocols 5 to 8: the password as it was typed.
+    // Not to be used again.
+    /// The `pc` build's login, in three messages. **No Ed25519 key**: a desktop
+    /// identity has nothing else to stake, so its account's password is the
+    /// credential, and it is encrypted on the way. Protocol 9. See
+    /// `identity::sealed`.
+    AskLoginKey = 0x07,
+    LoginKey = 0x08,
+    SealedLogin = 0x09,
     Keepalive = 0x10,
     KeepaliveAck = 0x11,
     StillPlaying = 0x12,
@@ -74,7 +88,9 @@ impl MsgId {
             0x03 => Auth,
             0x04 => AuthOk,
             0x05 => AuthFail,
-            0x06 => HelloPassword,
+            0x07 => AskLoginKey,
+            0x08 => LoginKey,
+            0x09 => SealedLogin,
             0x10 => Keepalive,
             0x11 => KeepaliveAck,
             0x12 => StillPlaying,
@@ -250,18 +266,21 @@ pub enum ClientMsg {
         signature: [u8; 64],
         platform_name: Option<String>,
     },
-    /// **The `pc` build's whole login, in one message.** No public key, no
-    /// `Challenge`, no separate `Auth` -- the account's password is the
-    /// credential, checked fresh right here exactly as `verify_password_login`
-    /// checks it on the website, and the reply is `AuthOk` or `AuthFail`
-    /// directly. `identity` is a `pc:<handle>` account handle -- see
-    /// `docs/identity.md`.
-    HelloPassword {
+    /// The `pc` build's first message. Answered with a `LoginKey`.
+    AskLoginKey {
         protocol: u16,
-        handle: String,
-        password: String,
-        /// As `Hello`'s.
-        port: Option<String>,
+        /// An X25519 key made for this one login.
+        client: [u8; 32],
+    },
+    /// **The `pc` build's login itself.** The account's password is the
+    /// credential, checked exactly as `verify_password_login` checks it on the
+    /// website, and the reply is `AuthOk` or `AuthFail`. The handle, the password
+    /// and the port are inside `sealed`: see `identity::sealed`.
+    SealedLogin {
+        protocol: u16,
+        client: [u8; 32],
+        cookie: [u8; COOKIE_LEN],
+        sealed: [u8; SEALED_LEN],
     },
     Keepalive {
         token: [u8; TOKEN_LEN],
@@ -339,6 +358,15 @@ fn read_protocol(r: &mut Reader) -> Result<u16, WireError> {
     Ok(protocol)
 }
 
+/// The same for the password login, which has only one layout.
+fn read_sealed_protocol(r: &mut Reader) -> Result<u16, WireError> {
+    let protocol = read_protocol(r)?;
+    if protocol < SEALED_SINCE {
+        return Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: protocol });
+    }
+    Ok(protocol)
+}
+
 /// A `Hello`'s port, which **the protocol decides the presence of**, never the
 /// bytes left over: a protocol-5 `Hello` with a string after it is trailing
 /// junk and refused as such, not read as a port.
@@ -372,10 +400,14 @@ impl ClientMsg {
                 w.bytes(signature).opt_string(platform_name.as_deref(), MAX_NAME);
                 w
             }
-            ClientMsg::HelloPassword { protocol, handle, password, port } => {
-                let mut w = Writer::open(MsgId::HelloPassword as u8);
-                w.u16(*protocol).string(handle, MAX_NAME).string(password, MAX_PASSWORD);
-                write_port(&mut w, *protocol, port.as_deref());
+            ClientMsg::AskLoginKey { protocol, client } => {
+                let mut w = Writer::open(MsgId::AskLoginKey as u8);
+                w.u16(*protocol).bytes(client).bytes(&[0; ASK_PADDING]);
+                w
+            }
+            ClientMsg::SealedLogin { protocol, client, cookie, sealed } => {
+                let mut w = Writer::open(MsgId::SealedLogin as u8);
+                w.u16(*protocol).bytes(client).bytes(cookie).bytes(sealed);
                 w
             }
             ClientMsg::Keepalive { token } => {
@@ -460,16 +492,18 @@ impl ClientMsg {
                 signature: r.array::<64>()?,
                 platform_name: r.opt_string(MAX_NAME)?,
             },
-            MsgId::HelloPassword => {
-                // Same rule as `Hello`.
-                let protocol = read_protocol(&mut r)?;
-                ClientMsg::HelloPassword {
-                    protocol,
-                    handle: r.string(MAX_NAME)?,
-                    password: r.string(MAX_PASSWORD)?,
-                    port: read_port(&mut r, protocol)?,
-                }
+            MsgId::AskLoginKey => {
+                let protocol = read_sealed_protocol(&mut r)?;
+                let client = r.array()?;
+                r.array::<ASK_PADDING>()?;
+                ClientMsg::AskLoginKey { protocol, client }
             }
+            MsgId::SealedLogin => ClientMsg::SealedLogin {
+                protocol: read_sealed_protocol(&mut r)?,
+                client: r.array()?,
+                cookie: r.array()?,
+                sealed: r.array()?,
+            },
             MsgId::Keepalive => ClientMsg::Keepalive { token: r.array()? },
             MsgId::StillPlaying => ClientMsg::StillPlaying { token: r.array()? },
             MsgId::StillPlayingWith => ClientMsg::StillPlayingWith {
@@ -516,6 +550,16 @@ pub enum ServerMsg {
         /// What this server saw as the sender's address. The console shows it
         /// on the debug page and offers it as a candidate.
         reflexive: SocketAddr,
+    },
+    /// The answer to `AskLoginKey`: what to encrypt a password to.
+    LoginKey {
+        /// This server's own key, the same for as long as its database is. **A
+        /// client remembers it** and sends nothing to a server that has another.
+        lasting: [u8; 32],
+        /// A key that is gone in minutes.
+        passing: [u8; 32],
+        /// Proof that the client is where it says, for it to send back.
+        cookie: [u8; COOKIE_LEN],
     },
     AuthOk {
         token: [u8; TOKEN_LEN],
@@ -598,6 +642,11 @@ impl ServerMsg {
             ServerMsg::Challenge { nonce, reflexive } => {
                 let mut w = Writer::open(MsgId::Challenge as u8);
                 w.bytes(nonce).addr(*reflexive);
+                w
+            }
+            ServerMsg::LoginKey { lasting, passing, cookie } => {
+                let mut w = Writer::open(MsgId::LoginKey as u8);
+                w.bytes(lasting).bytes(passing).bytes(cookie);
                 w
             }
             ServerMsg::AuthOk {
@@ -711,6 +760,11 @@ impl ServerMsg {
                 nonce: r.array()?,
                 reflexive: r.addr()?,
             },
+            MsgId::LoginKey => ServerMsg::LoginKey {
+                lasting: r.array()?,
+                passing: r.array()?,
+                cookie: r.array()?,
+            },
             MsgId::AuthOk => ServerMsg::AuthOk {
                 token: r.array()?,
                 display_name: r.string(MAX_NAME)?,
@@ -798,17 +852,12 @@ mod tests {
             },
             ClientMsg::Auth { signature: [9; 64], platform_name: Some("Grisu".into()) },
             ClientMsg::Auth { signature: [0; 64], platform_name: None },
-            ClientMsg::HelloPassword {
+            ClientMsg::AskLoginKey { protocol: PROTOCOL, client: [7; 32] },
+            ClientMsg::SealedLogin {
                 protocol: PROTOCOL,
-                handle: "Grisu".into(),
-                password: "correct horse battery staple".into(),
-                port: Some("alphax64".into()),
-            },
-            ClientMsg::HelloPassword {
-                protocol: OLDEST_PROTOCOL,
-                handle: "Grisu".into(),
-                password: "correct horse battery staple".into(),
-                port: None,
+                client: [7; 32],
+                cookie: [6; COOKIE_LEN],
+                sealed: [5; SEALED_LEN],
             },
             ClientMsg::Keepalive { token: [1; TOKEN_LEN] },
             ClientMsg::StillPlaying { token: [1; TOKEN_LEN] },
@@ -844,6 +893,7 @@ mod tests {
     fn server_messages_round_trip() {
         let cases = vec![
             ServerMsg::Challenge { nonce: [3; 32], reflexive: addr("203.0.113.7:51000") },
+            ServerMsg::LoginKey { lasting: [1; 32], passing: [2; 32], cookie: [3; COOKIE_LEN] },
             ServerMsg::AuthOk {
                 token: [4; TOKEN_LEN],
                 display_name: "Grisu".into(),
@@ -980,15 +1030,30 @@ mod tests {
         assert!(ClientMsg::decode(&bytes).is_err());
     }
 
-    /// `HelloPassword` is the `pc` build's `Hello`, and follows the same rule.
+    /// The `pc` build's login follows the same rule, and has no older layout.
     #[test]
-    fn a_protocol_mismatch_is_refused_at_hello_password() {
-        let mut w = Writer::open(MsgId::HelloPassword as u8);
-        w.u16(PROTOCOL + 1).string("Grisu", MAX_NAME).string("hunter2", MAX_PASSWORD);
-        let bytes = w.finish().unwrap();
+    fn a_protocol_mismatch_is_refused_at_a_password_login() {
+        for id in [MsgId::AskLoginKey, MsgId::SealedLogin] {
+            for theirs in [SEALED_SINCE - 1, PROTOCOL + 1] {
+                let mut w = Writer::open(id as u8);
+                w.u16(theirs).bytes(&[0; 300]);
+                assert_eq!(
+                    ClientMsg::decode(&w.finish().unwrap()),
+                    Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs })
+                );
+            }
+        }
+    }
+
+    /// Whatever a client was built to send, this server does not read a
+    /// password that anybody on the way could have.
+    #[test]
+    fn a_password_in_the_clear_is_not_a_message() {
+        let mut w = Writer::open(0x06);
+        w.u16(8).string("Grisu", MAX_NAME).string("hunter2", MAX_PASSWORD).string("", MAX_NAME);
         assert_eq!(
-            ClientMsg::decode(&bytes),
-            Err(WireError::ProtocolMismatch { ours: PROTOCOL, theirs: PROTOCOL + 1 })
+            ClientMsg::decode(&w.finish().unwrap()),
+            Err(WireError::UnknownMessage(0x06))
         );
     }
 

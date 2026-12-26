@@ -16,6 +16,7 @@ use alphacomputer::identity::platform_id::{
     friend_code_for, principal_id_string, wii_u_user_id, Platform, PlatformId,
 };
 use alphacomputer::identity::port::Port;
+use alphacomputer::identity::sealed;
 use alphacomputer::relay::{Action, Side};
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::wire::msg::{Beside, ClientMsg, SaveProfile, ServerMsg, TOKEN_LEN};
@@ -186,6 +187,21 @@ fn server() -> Rendezvous {
 fn server_and_db() -> (Rendezvous, Arc<Db>) {
     let db = Arc::new(Db::in_memory().unwrap());
     (Rendezvous::new(Arc::clone(&db), 64, 8, true, None), db)
+}
+
+/// The password login as a desktop build does it: ask for the key, encrypt.
+fn password_login(
+    s: &mut Rendezvous,
+    from: SocketAddr,
+    handle: &str,
+    password: &str,
+    now: Instant,
+) -> ServerMsg {
+    let secret: [u8; 32] = rand::random();
+    let ask = sealed::ask(&secret).encode().unwrap();
+    let key = s.handle(from, &ask, now).remove(0).msg;
+    let login = sealed::answer(&secret, &key, handle, password, "alphax64").expect("a login key");
+    s.handle(from, &login.encode().unwrap(), now).remove(0).msg
 }
 
 fn link_to_new_account(db: &Db, console: &Console) -> alphacomputer::identity::account::AccountId {
@@ -845,16 +861,7 @@ fn a_pc_login_authenticates_with_a_password_not_a_key() {
     .unwrap();
 
     let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
-    let hello = ClientMsg::HelloPassword {
-        protocol: PROTOCOL,
-        handle: "Grisu".into(),
-        password: "a good long password".into(),
-        port: Some("alphax64".into()),
-    }
-    .encode()
-    .unwrap();
-    let out = server.handle(addr, &hello, now);
-    assert_eq!(out.len(), 1, "one message logs a pc build in");
+    let answer = password_login(&mut server, addr, "Grisu", "a good long password", now);
     let ServerMsg::AuthOk {
         token,
         display_name,
@@ -862,9 +869,9 @@ fn a_pc_login_authenticates_with_a_password_not_a_key() {
         first_claim,
         key_fingerprint,
         ..
-    } = &out[0].msg
+    } = &answer
     else {
-        panic!("expected AuthOk, got {:?}", out[0].msg);
+        panic!("expected AuthOk, got {answer:?}");
     };
     assert_eq!(display_name, "Grisu the Builder");
     assert_eq!(account_handle.as_deref(), Some("Grisu"));
@@ -898,16 +905,7 @@ fn a_wrong_pc_password_is_refused_without_a_key_exchange() {
     let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
 
     for (handle, password) in [("Grisu", "wrong password"), ("nobody", "a good long password")] {
-        let hello = ClientMsg::HelloPassword {
-            protocol: PROTOCOL,
-            handle: handle.into(),
-            password: password.into(),
-            port: Some("alphax64".into()),
-        }
-        .encode()
-        .unwrap();
-        let out = server.handle(addr, &hello, now);
-        match &out[0].msg {
+        match &password_login(&mut server, addr, handle, password, now) {
             ServerMsg::AuthFail { reason } => assert!(reason.contains("do not match"), "{reason}"),
             other => panic!("expected AuthFail for {handle:?}, got {other:?}"),
         }
@@ -932,18 +930,10 @@ fn a_pc_login_has_no_link_code_or_unlink() {
     )
     .unwrap();
     let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
-    let hello = ClientMsg::HelloPassword {
-        protocol: PROTOCOL,
-        handle: "Grisu".into(),
-        password: "a good long password".into(),
-        port: Some("alphax64".into()),
-    }
-    .encode()
-    .unwrap();
-    let ServerMsg::AuthOk { token, .. } = &server.handle(addr, &hello, now)[0].msg else {
+    let answer = password_login(&mut server, addr, "Grisu", "a good long password", now);
+    let ServerMsg::AuthOk { token, .. } = answer else {
         panic!("login should have succeeded");
     };
-    let token = *token;
 
     for msg in [ClientMsg::RequestLinkCode { token }, ClientMsg::Unlink { token }] {
         let out = server.handle(addr, &msg.encode().unwrap(), now);

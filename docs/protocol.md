@@ -26,12 +26,12 @@ Sharing a world is a separate TCP port with its own format — see
   worth catching, not ignoring.
 - The protocol is checked at `Hello` **before any later field is interpreted**,
   and it alone decides that `Hello`'s layout.
-- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (8).** 5 and 6
+- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (9).** 5 and 6
   differ only in the `Hello`s, by a field appended at the end, so a protocol-5
   console is read exactly as it was; every other message is the same bytes in
   both. 7 changed no message: it added `PunchNowGuest`, which only a host at 7 or
   later is sent. 8 likewise: it added `StillPlayingWith`, which an older console
-  never sends. **A server older than a console refuses it** at `Hello`, as the
+  never sends. 9 changed only the password login, which no console sends. **A server older than a console refuses it** at `Hello`, as the
   rule has always been, so the server is updated before the consoles are. Raise `OLDEST_PROTOCOL` with `PROTOCOL` the next time
   anything *other* than the `Hello`s changes shape.
 
@@ -45,8 +45,9 @@ C -> S  0x03 Auth          [64] signature, opt<string> platform_name
 S -> C  0x04 AuthOk        [16] token, string display_name, opt<string> handle,
                            bool first_claim, opt<string> key_fingerprint, u16 transfer_port
         0x05 AuthFail      string reason
-C -> S  0x06 HelloPassword u16 protocol, string handle, string password,
-                           string port                    (protocol 6; absent at 5)
+C -> S  0x07 AskLoginKey   u16 protocol, [32] client, [46] zeroes      (protocol 9)
+S -> C  0x08 LoginKey      [32] lasting, [32] passing, [16] cookie
+C -> S  0x09 SealedLogin   u16 protocol, [32] client, [16] cookie, [216] sealed
 ```
 
 `transfer_port` is protocol 3: the TCP port world sharing listens on, on the
@@ -118,14 +119,51 @@ free of charge, no STUN server needed.
 
 ### `pc`: a password instead of a key
 
-A desktop build has no console secret to stake a key against, so it does not
-send `Hello` at all — it sends **`HelloPassword`**, straight through to
-`AuthOk` or `AuthFail` in one round trip, with no `Challenge` in between and
-no `public_key`. `handle` and `password` are what a player would type on the
-website's sign-in form (a `Hello` naming a `pc:` identity is refused: a key would
-be a way past the password), and the server checks them the same way — the same
-`verify_password_login` a wrong guess costs the same Argon2 verification
-whether or not the username exists.
+A desktop build has no console secret to stake a key against, so it does not send
+`Hello` (one naming a `pc:` identity is refused: a key would be a way past the
+password). It sends its account's username and password, **encrypted**:
+
+```
+desktop                                server
+-- AskLoginKey(client) -------------->
+                                       <-- LoginKey(lasting, passing, cookie)
+-- SealedLogin(client, cookie, sealed) ->
+                                       <-- AuthOk or AuthFail
+```
+
+`client`, `lasting` and `passing` are X25519 public keys. `sealed` is
+ChaCha20-Poly1305 (RFC 8439) with
+
+```
+key    first 32 bytes of SHA-512(
+         "alphacomputer/sealed-login/v1\0"
+         || X25519(client, lasting) || X25519(client, passing)
+         || client || lasting || passing)
+nonce  twelve zeroes
+aad    the datagram up to `sealed`: magic, id, protocol, client, cookie (55 bytes)
+plain  string handle, string password, string port, then zeroes up to 200 bytes
+```
+
+What the client has to do, and `identity::sealed` has it written out:
+
+- **A new `client` key for every login**, from the system's random source. The
+  nonce never changes, so a key used for two different logins gives both away. A
+  resend is the same bytes again.
+- **Remember `lasting`** beside the server's address, and send nothing to a server
+  that answers with another one: that is what somebody in between looks like. Tell
+  the player rather than asking them to accept it. The server prints its key when
+  it starts, as `login key`.
+- Refuse an X25519 result that is all zeroes.
+- On `AuthFail` with "that login has expired", start over from `AskLoginKey`. A
+  cookie is good for two minutes at least, for one address and port.
+
+`AskLoginKey` is as long as its answer, so a forged source gains nothing by it.
+The server checks the password the way the website does -- the same
+`verify_password_login`, the same Argon2 whether or not the username exists --
+and limits how often it may be wrong; see [identity.md](identity.md#passwords).
+
+**`HelloPassword` (0x06, protocols 5 to 8) carried the password as it was typed**
+and is gone. Nothing had shipped that sent it. Its id is not to be used again.
 
 Because a `pc:` identity *is* the account's own handle (see
 [identity.md](identity.md)), a successful password check both authenticates
@@ -134,8 +172,7 @@ this login **and** is the whole of what a console's link code otherwise does
 both refused with an `Error` for a token issued this way.
 
 `AuthOk.key_fingerprint` is `None` for a `pc` login: there is no key, so
-nothing to show a player to compare. Protocol 5 added `HelloPassword` and made
-`key_fingerprint` optional for it.
+nothing to show a player to compare.
 
 ## Session
 

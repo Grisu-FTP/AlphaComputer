@@ -52,6 +52,14 @@ async fn main() -> Result<()> {
         config.relay_public_addr,
     )));
 
+    {
+        let mut r = rendezvous.lock().expect("rendezvous mutex poisoned");
+        r.set_max_logins_per_address(config.max_logins_per_address);
+        r.relay.set_limits(config.max_relays_per_address, config.max_relay_bytes_per_second);
+        // For whoever wants to compare it with what their desktop build shows.
+        tracing::info!(key = %hex::encode(r.desktop().public_key()), "login key");
+    }
+
     if config.relay_enabled && config.relay_public_addr.is_none() {
         tracing::warn!(
             "relay_enabled is true but relay_public_addr is unset; \
@@ -90,6 +98,9 @@ async fn main() -> Result<()> {
                 max_bytes: config.max_transfer_bytes,
                 max_downloads: config.max_downloads_per_transfer,
                 max_per_address: config.max_transfers_per_address,
+                max_downloads_per_address: config.max_downloads_per_address,
+                max_idle: (config.max_transfer_idle_minutes > 0)
+                    .then(|| Duration::from_secs(60 * u64::from(config.max_transfer_idle_minutes))),
             },
         )?;
         let service = Arc::new(Service {

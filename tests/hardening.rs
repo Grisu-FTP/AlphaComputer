@@ -19,8 +19,11 @@ use alphacomputer::identity::auth::{Challenge, PublicKey};
 use alphacomputer::identity::password;
 use alphacomputer::identity::platform_id::{friend_code_for, Platform, PlatformId};
 use alphacomputer::identity::port::Port;
+use alphacomputer::identity::sealed;
 use alphacomputer::relay::Action;
-use alphacomputer::rendezvous::server::{Outgoing, Rendezvous, PEER_TIMEOUT};
+use alphacomputer::rendezvous::server::{
+    Outgoing, Rendezvous, MAX_LOGINS_PER_ADDRESS, PEER_TIMEOUT,
+};
 use alphacomputer::web::linkcode;
 use alphacomputer::web::routes::{router, WebState};
 use alphacomputer::wire::msg::{ClientMsg, ServerMsg, TOKEN_LEN};
@@ -151,6 +154,21 @@ impl Console {
     }
 }
 
+/// The password login as a desktop build does it: ask for the key, encrypt.
+fn password_login(
+    s: &mut Rendezvous,
+    from: SocketAddr,
+    handle: &str,
+    password: &str,
+    now: Instant,
+) -> ServerMsg {
+    let secret: [u8; 32] = rand::random();
+    let ask = sealed::ask(&secret).encode().unwrap();
+    let key = s.handle(from, &ask, now).remove(0).msg;
+    let login = sealed::answer(&secret, &key, handle, password, "alphax64").expect("a login key");
+    s.handle(from, &login.encode().unwrap(), now).remove(0).msg
+}
+
 fn relay_token(out: &[Outgoing], to: SocketAddr) -> Option<[u8; TOKEN_LEN]> {
     out.iter().find(|o| o.to == to).and_then(|o| match o.msg {
         ServerMsg::RelayAllocated { token, .. } => Some(token),
@@ -193,6 +211,37 @@ fn a_password_login_removes_a_key_somebody_left_on_the_row() {
     assert_eq!(db.bound_key(&id).unwrap(), None);
 }
 
+/// There are no strength rules, so what stands between a weak password and
+/// somebody guessing is how often they may.
+#[test]
+fn passwords_cannot_be_guessed_at_speed() {
+    let now = Instant::now();
+    let (mut s, db) = server();
+    register(&db, "victim");
+    let owner = at("198.51.100.1:5000");
+    let guesser = at("198.51.100.66:5000");
+    let told = |m: ServerMsg| match m {
+        ServerMsg::AuthFail { reason } => reason,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(
+        password_login(&mut s, owner, "victim", PASSWORD, now),
+        ServerMsg::AuthOk { .. }
+    ));
+    for n in 0..10 {
+        // However it is spelled, and whatever port it comes from.
+        let from = SocketAddr::new(guesser.ip(), 5000 + n);
+        let reason = told(password_login(&mut s, from, " VICTIM", "wrong", now));
+        assert!(reason.contains("do not match"), "{reason}");
+    }
+    // Not even the right one, or its answer would be worth going on for.
+    let reason = told(password_login(&mut s, guesser, "victim", PASSWORD, now));
+    assert!(reason.contains("too many"), "{reason}");
+    let later = now + Duration::from_secs(30);
+    assert!(told(password_login(&mut s, guesser, "victim", "wrong", later)).contains("do not match"));
+    assert!(told(password_login(&mut s, guesser, "victim", "wrong", later)).contains("too many"));
+}
+
 // ------------------------------------------------ replies to spoofed sources
 
 /// The magic is public, so anybody can put it on a datagram with somebody
@@ -207,15 +256,18 @@ fn nobody_who_has_not_logged_in_is_sent_more_than_they_sent() {
             let mut d = MAGIC.to_vec();
             d.push(id);
             d.resize(d.len() + len, 0);
-            // A whole `HelloPassword` is answered at the rate passwords are
-            // checked, which is what bounds it.
-            if ClientMsg::decode(&d).is_ok_and(|m| matches!(m, ClientMsg::HelloPassword { .. })) {
-                continue;
-            }
             asked.push(d);
         }
     }
     asked.push(Console::new(1, "198.51.100.1:1").hello());
+    asked.push(sealed::ask(&[7; 32]).encode().unwrap());
+    let unasked = ServerMsg::LoginKey {
+        lasting: sealed::public_of(&[1; 32]),
+        passing: sealed::public_of(&[2; 32]),
+        cookie: [3; 16],
+    };
+    let login = sealed::answer(&[7; 32], &unasked, "victim", PASSWORD, "alphax64").unwrap();
+    asked.push(login.encode().unwrap());
     for identity in ["", "pc:abc", "3ds:1", "other:u-zz", "wiiu:0123456789"] {
         let hello = ClientMsg::Hello {
             protocol: PROTOCOL,
@@ -300,6 +352,52 @@ fn a_console_on_another_network_logs_in_again_and_keeps_its_place() {
     host.addr = at("203.0.113.98:5000");
     assert!(host.log_in(&mut s, now));
     assert_eq!(s.directory.get(session).unwrap().host_reflexive, host.addr);
+}
+
+// ------------------------------------------------------------ many logins
+
+/// A login is a key pair, so one person could be every console there is: enough
+/// of them to fill the session list, or to slow what looks at each.
+#[test]
+fn one_address_cannot_hold_any_number_of_logins() {
+    let now = Instant::now();
+    let (mut s, db) = server();
+    let max = MAX_LOGINS_PER_ADDRESS as u8;
+    let mut held: Vec<Console> = (0..max)
+        .map(|n| Console::online(n, &format!("198.51.100.1:{}", 5000 + u16::from(n)), &mut s, now))
+        .collect();
+    let mut extra = Console::new(200, "198.51.100.1:9000");
+    assert!(!extra.log_in(&mut s, now));
+    assert!(db.identity(&extra.id).unwrap().is_none(), "and nothing was written for it");
+    register(&db, "desktop");
+    let got = password_login(&mut s, at("198.51.100.1:9001"), "desktop", PASSWORD, now);
+    assert!(matches!(got, ServerMsg::AuthFail { .. }), "nor with a password: {got:?}");
+
+    // One that is there may log in again, and other addresses are not affected.
+    assert!(held[0].log_in(&mut s, now));
+    Console::online(201, "198.51.100.2:5000", &mut s, now);
+
+    // A login that ends gives its place back, on its own or by moving away.
+    held[1].addr = at("198.51.100.3:5000");
+    assert!(held[1].log_in(&mut s, now));
+    assert!(extra.log_in(&mut s, now));
+    assert!(!Console::new(202, "198.51.100.1:9002").log_in(&mut s, now));
+    let later = now + PEER_TIMEOUT + Duration::from_secs(1);
+    s.sweep(later);
+    assert_eq!(s.peer_count(), 0);
+    assert!(Console::new(202, "198.51.100.1:9002").log_in(&mut s, later));
+}
+
+/// A login is several writes with everybody waiting.
+#[test]
+fn one_console_cannot_log_in_over_and_over() {
+    let now = Instant::now();
+    let (mut s, _) = server();
+    let mut c = Console::new(1, "198.51.100.1:5000");
+    let got = (0..200).filter(|_| c.log_in(&mut s, now)).count();
+    assert_eq!(got, 64);
+    assert!(Console::new(2, "198.51.100.2:5000").log_in(&mut s, now), "nobody else is held up");
+    assert!(c.log_in(&mut s, now + Duration::from_secs(2)));
 }
 
 // ------------------------------------------------------------ the session list
@@ -519,14 +617,14 @@ async fn changing_the_password_signs_out_everybody_else() {
     let theirs = linkcode::open_account_session(&site.db, account).unwrap();
     let on_console = linkcode::open_console_session(&site.db, &console).unwrap();
     let desktop = at("198.51.100.66:5000");
-    let login = ClientMsg::HelloPassword {
-        protocol: PROTOCOL,
-        handle: "victim".into(),
-        password: PASSWORD.into(),
-        port: None,
-    };
-    let out = site.rendezvous.lock().unwrap().handle(desktop, &login.encode().unwrap(), Instant::now());
-    let ServerMsg::AuthOk { token, .. } = out[0].msg else { panic!("{:?}", out[0].msg) };
+    let got = password_login(
+        &mut site.rendezvous.lock().unwrap(),
+        desktop,
+        "victim",
+        PASSWORD,
+        Instant::now(),
+    );
+    let ServerMsg::AuthOk { token, .. } = got else { panic!("{got:?}") };
 
     let form = "current=a+good+long+password&fresh=another+one&confirm=another+one";
     let (status, _) = site.post("/settings/password", form, Some(&mine), &[]).await;

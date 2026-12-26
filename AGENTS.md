@@ -20,7 +20,8 @@ sent back out, deleted. Never decompress, parse or validate one here.
   each other at `Hello`, never misread each other's bytes. The one exception
   is `OLDEST_PROTOCOL`: the server still reads protocol 5, because 6 only
   appended a field to the `Hello`s and the version picks their layout, and 7
-  only added a message that older consoles are not sent. Raise it with
+  only added a message that older consoles are not sent. 9 only changed the password
+  login, which no console sends. Raise it with
   `PROTOCOL` the next time any other message changes.
 - [docs/transfer.md](docs/transfer.md) before changing `src/transfer/`. It has
   its own `TRANSFER_PROTOCOL`; bump that one, not `wire::PROTOCOL`.
@@ -38,7 +39,14 @@ sent back out, deleted. Never decompress, parse or validate one here.
 - **Nothing unproven is worth spoofing.** An address that has not answered a
   challenge is never sent more than came from it, a token never moves a login to
   another address, and the relay only sends to addresses that logged in.
+- **No datagram walks every login.** They are cheap and behind one lock; look
+  peers up through `rendezvous::peers::Peers`. Per-address limits count by
+  `net::network_of`, never by a bare address.
 - **Argon2 runs in `password::Gate` and nowhere else**, never under a lock.
+- **A password never crosses the network in the clear**, and is not looked at
+  before its sender has returned a cookie. `identity::sealed` is the one place
+  that puts cryptography together; read docs/identity.md, "The encrypted login",
+  before changing a byte of it.
 - **A `pc:` identity never has a key.** Its credential is the password.
 - **Escape everything on the way into HTML.** Mii names are attacker-controlled.
 - **Playtime is measured, never reported.** A console sends `StillPlaying` and
@@ -62,7 +70,7 @@ sent back out, deleted. Never decompress, parse or validate one here.
 ## Tests
 
 ```sh
-cargo test              # 258, all of them fast
+cargo test              # 282, all of them fast
 cargo clippy --all-targets
 ```
 
@@ -104,14 +112,18 @@ Name a test after the property it defends, not the function it calls —
 - Friend lists: the table exists, nothing reads or writes it.
 - Copies over local wireless never touch this server and are not counted in
   "Worlds transferred"; only downloads on the transfer port are.
+- **A console is not told that its shared world was given up** for want of
+  downloads (`max_transfer_idle_minutes`): it goes on showing the code. Saying so
+  on its share screen belongs in AlphaCore.
 - **No throttle on wrong transfer codes**, as with join codes. Written down in
   docs/transfer.md.
 - **One relay allocation per session.** `Relay::allocate` keys them by session
   id, so the server refuses a second guest that needs one while the first is
   using it; lifting the limit means keying allocations by pair.
-- **No limit on logins per address.** A login costs a key pair, so one person can
-  hold many: enough to fill the session list, or to keep places in open sessions
-  for as long as they stay online.
+- **The desktop half of the encrypted login.** `identity::sealed` has both ends
+  and docs/protocol.md says what a client must do, remembering the server's key
+  above all. Alphax64's online code is still the protocol-4 harness.
+- **The website does not count wrong passwords**; its proxy has to.
 
 ## Done since, and where the other half lives
 
@@ -125,7 +137,8 @@ two implementations honest and both should be kept working:
   prints this encoder's bytes for every message, and the console's test suite
   asserts its own encoder produces them and its decoder reads them back. The
   transfer port's frames are in the same file. **Re-run it whenever
-  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** It is at protocol 8. The
+  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** The file there is still at
+  protocol 8, which this server reads; take it to 9 together with `kProtocol`. The
   three ports share the one file through their `AlphaCore/` submodule.
 - `./build-host/3dalpha --online <server> host` and `... join <code>` in that
   repository drive two consoles through this server for real -- login,
