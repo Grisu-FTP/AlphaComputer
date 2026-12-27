@@ -19,7 +19,9 @@ use alphacomputer::identity::port::Port;
 use alphacomputer::identity::sealed;
 use alphacomputer::relay::{Action, Side};
 use alphacomputer::rendezvous::server::Rendezvous;
-use alphacomputer::wire::msg::{Beside, ClientMsg, SaveProfile, ServerMsg, TOKEN_LEN};
+use alphacomputer::wire::msg::{
+    Activity, Beside, ClientMsg, FriendInfo, SaveProfile, ServerMsg, Standing, WorldKind, TOKEN_LEN,
+};
 use alphacomputer::wire::{OLDEST_PROTOCOL, PROTOCOL};
 
 /// A console, as far as the server is concerned.
@@ -32,6 +34,7 @@ struct Console {
     /// The build it says it is, and the protocol it says it in. Its console's
     /// default port at the current protocol unless a test changes either.
     port: Option<String>,
+    version: Option<String>,
     protocol: u16,
 }
 
@@ -69,6 +72,7 @@ impl Console {
             token: [0; TOKEN_LEN],
             name: name.into(),
             port: Some(identity_port(&identity)),
+            version: Some("a1.1.2".into()),
             protocol: PROTOCOL,
             identity,
         }
@@ -84,7 +88,47 @@ impl Console {
     fn at_protocol_5(mut self) -> Self {
         self.protocol = OLDEST_PROTOCOL;
         self.port = None;
+        self.version = None;
         self
+    }
+
+    /// The same console, on another version of the game.
+    fn playing(mut self, version: &str) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    fn say(&self, server: &mut Rendezvous, msg: ClientMsg, now: Instant) -> ServerMsg {
+        let mut out = server.handle(self.addr, &msg.encode().unwrap(), now);
+        assert_eq!(out.len(), 1, "{msg:?} gets one answer");
+        out.remove(0).msg
+    }
+
+    fn in_world(&self, server: &mut Rendezvous, world: WorldKind, now: Instant) -> (u16, u32) {
+        let msg = ClientMsg::StillPlayingIn { token: self.token, world, beside: vec![] };
+        match self.say(server, msg, now) {
+            ServerMsg::PlaytimeAck { credited_s, total_s } => (credited_s, total_s),
+            other => panic!("expected PlaytimeAck, got {other:?}"),
+        }
+    }
+
+    fn add_friend(&self, server: &mut Rendezvous, name: &str, now: Instant) -> Standing {
+        let msg = ClientMsg::AddFriend { token: self.token, name: name.into() };
+        match self.say(server, msg, now) {
+            ServerMsg::FriendStanding { standing, .. } => standing,
+            other => panic!("expected FriendStanding, got {other:?}"),
+        }
+    }
+
+    fn friends(&self, server: &mut Rendezvous, now: Instant) -> (u32, Vec<FriendInfo>) {
+        let msg = ClientMsg::AskFriends { token: self.token, known: 0, from: 0 };
+        match self.say(server, msg, now) {
+            ServerMsg::Friends { state, total, friends, .. } => {
+                assert_eq!(total as usize, friends.len(), "it fits one datagram");
+                (state, friends)
+            }
+            other => panic!("expected Friends, got {other:?}"),
+        }
     }
 
     fn hello(&self) -> Vec<u8> {
@@ -93,6 +137,7 @@ impl Console {
             identity: self.identity.canonical(),
             public_key: *self.signing.verifying_key().as_bytes(),
             port: self.port.clone(),
+            version: self.version.clone(),
         }
         .encode()
         .unwrap()
@@ -200,7 +245,7 @@ fn password_login(
     let secret: [u8; 32] = rand::random();
     let ask = sealed::ask(&secret).encode().unwrap();
     let key = s.handle(from, &ask, now).remove(0).msg;
-    let login = sealed::answer(&secret, &key, handle, password, "alphax64").expect("a login key");
+    let login = sealed::answer(&secret, &key, handle, password, "alphax64", "a1.1.2").expect("a login key");
     s.handle(from, &login.encode().unwrap(), now).remove(0).msg
 }
 
@@ -1623,4 +1668,265 @@ fn a_console_that_stops_playing_has_nobody_beside_it() {
     console.still_playing_with(&mut server, &["Guest 1"], later);
     console.log_in(&mut server, later);
     assert_eq!(server.playing_with(&console.identity), None);
+}
+
+/// Registers an account and puts `console` on it.
+fn on_account(db: &Db, console: &Console, handle: &str, name: &str) {
+    use alphacomputer::identity::account::Handle;
+    let account = db.register_account(&Handle::new(handle).unwrap(), name, "", None).unwrap();
+    db.link_identity(&console.identity, account.id).unwrap();
+}
+
+/// Two linked consoles that are logged in and friends with each other.
+fn two_friends(s: &mut Rendezvous, db: &Db, now: Instant) -> (Console, Console) {
+    let mut anna = Console::new(0x1111_1111, "198.51.100.10:50000", "A", 1);
+    let mut bert = Console::switch(2, "203.0.113.20:60000", "B", 2);
+    anna.log_in(s, now);
+    bert.log_in(s, now);
+    on_account(db, &anna, "anna", "Anna");
+    on_account(db, &bert, "bert", "Bert the Miner");
+    assert_eq!(anna.add_friend(s, "Bert the Miner", now), Standing::YouAsked);
+    assert_eq!(bert.add_friend(s, "ANNA", now), Standing::Friends);
+    (anna, bert)
+}
+
+/// A world nobody else is in: no session is opened for it, and it is worth
+/// hours and seen by friends all the same.
+#[test]
+fn a_singleplayer_world_counts_its_hours_and_shows_its_player_to_friends() {
+    let now = Instant::now();
+    let s = std::time::Duration::from_secs;
+    let (mut server, db) = server_and_db();
+    let (anna, bert) = two_friends(&mut server, &db, now);
+    let seen = |server: &mut Rendezvous, at| {
+        let mut rows = bert.friends(server, at).1;
+        assert_eq!(rows.len(), 1);
+        let f = rows.remove(0);
+        (f.activity, f.port, f.version)
+    };
+    let on = |activity| (activity, "3dalpha".to_string(), "a1.1.2".to_string());
+    assert_eq!(seen(&mut server, now), on(Activity::Online));
+
+    assert_eq!(anna.in_world(&mut server, WorldKind::Singleplayer, now), (0, 0));
+    assert_eq!(anna.in_world(&mut server, WorldKind::Singleplayer, now + s(10)), (10, 10));
+    assert_eq!(server.directory.len(), 0, "nothing was opened for it");
+    assert_eq!(seen(&mut server, now + s(10)), on(Activity::Singleplayer));
+
+    // Whatever it says it is in is worth the same seconds.
+    assert_eq!(anna.in_world(&mut server, WorldKind::Multiplayer, now + s(20)), (10, 20));
+    assert_eq!(seen(&mut server, now + s(20)), on(Activity::Multiplayer));
+
+    // It stops, and is then only online; and then it is gone.
+    let menu = ClientMsg::Keepalive { token: anna.token };
+    anna.say(&mut server, menu, now + s(55));
+    server.sweep(now + s(55));
+    assert_eq!(seen(&mut server, now + s(55)), on(Activity::Online));
+    bert.in_world(&mut server, WorldKind::Singleplayer, now + s(100));
+    server.sweep(now + s(120));
+    let gone = (Activity::Offline, String::new(), String::new());
+    assert_eq!(seen(&mut server, now + s(120)), gone);
+    assert_eq!(db.playtime_for(&anna.identity).unwrap(), 20);
+}
+
+/// A console from before protocol 10 does not say what kind of world it is in.
+#[test]
+fn an_older_consoles_world_is_told_by_whether_it_was_introduced() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+    let (anna, bert) = two_friends(&mut server, &db, now);
+    anna.still_playing(&mut server, now);
+    assert_eq!(bert.friends(&mut server, now).1[0].activity, Activity::Singleplayer);
+    host(&anna, &mut server, now);
+    assert_eq!(bert.friends(&mut server, now).1[0].activity, Activity::Multiplayer);
+}
+
+fn host(console: &Console, server: &mut Rendezvous, now: Instant) -> (u64, String) {
+    let msg = ClientMsg::HostSession {
+        token: console.token,
+        world_name: "New World".into(),
+        game: "3ds".into(),
+        max_players: 4,
+        locked: false,
+        local_addr: None,
+    };
+    match console.say(server, msg, now) {
+        ServerMsg::SessionOpened { session_id, join_code } => (session_id, join_code),
+        other => panic!("expected SessionOpened, got {other:?}"),
+    }
+}
+
+/// Asking again is what a console does all evening, so it must cost it nothing
+/// until there is something to tell.
+#[test]
+fn a_friend_list_is_sent_again_only_when_something_in_it_changed() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+    let (anna, bert) = two_friends(&mut server, &db, now);
+    let (state, _) = bert.friends(&mut server, now);
+    let ask = || ClientMsg::AskFriends { token: bert.token, known: state, from: 0 };
+    assert_eq!(bert.say(&mut server, ask(), now), ServerMsg::FriendsSame { state });
+
+    anna.in_world(&mut server, WorldKind::Singleplayer, now);
+    let ServerMsg::Friends { state: newer, friends, .. } = bert.say(&mut server, ask(), now) else {
+        panic!("a friend started playing");
+    };
+    assert_ne!(newer, state);
+    assert_eq!(friends[0].activity, Activity::Singleplayer);
+}
+
+/// **A friend code is enough to take somebody's identity**, so being somebody's
+/// friend must not show it. Nor is anything shown before they said yes.
+#[test]
+fn a_friend_list_gives_away_no_identity_and_a_request_no_presence() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+    let (anna, bert) = two_friends(&mut server, &db, now);
+    let ask = ClientMsg::AskFriends { token: bert.token, known: 0, from: 0 }.encode().unwrap();
+    let bytes = server.handle(bert.addr, &ask, now)[0].msg.encode().unwrap();
+    let code = anna.identity.id().as_bytes();
+    assert!(!bytes.windows(code.len()).any(|w| w == code));
+
+    let mut carl = Console::new(0x3333_3333, "192.0.2.9:4000", "C", 3);
+    carl.log_in(&mut server, now);
+    on_account(&db, &carl, "carl", "Carl");
+    assert_eq!(carl.add_friend(&mut server, "anna", now), Standing::YouAsked);
+    for (who, standing) in [(&carl, Standing::YouAsked), (&anna, Standing::TheyAsked)] {
+        let rows = who.friends(&mut server, now).1;
+        let row = rows.iter().find(|f| f.standing == standing).expect("the request is a row");
+        assert_eq!((row.activity, row.port.as_str()), (Activity::Offline, ""));
+    }
+
+    // Declined, and off both lists.
+    let no = ClientMsg::RemoveFriend { token: anna.token, handle: "carl".into() };
+    let ServerMsg::FriendStanding { standing, .. } = anna.say(&mut server, no, now) else {
+        panic!("a request can be declined");
+    };
+    assert_eq!(standing, Standing::None);
+    assert!(carl.friends(&mut server, now).1.is_empty());
+}
+
+#[test]
+fn friends_need_an_account_and_a_name_that_means_one_player() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+    let (anna, _) = two_friends(&mut server, &db, now);
+    let mut bare = Console::new(0x3333_3333, "192.0.2.9:4000", "C", 3);
+    bare.log_in(&mut server, now);
+    let refused = |server: &mut Rendezvous, who: &Console, name: &str| {
+        let msg = ClientMsg::AddFriend { token: who.token, name: name.into() };
+        match who.say(server, msg, now) {
+            ServerMsg::Error { reason } => reason,
+            other => panic!("expected Error, got {other:?}"),
+        }
+    };
+    assert!(refused(&mut server, &bare, "anna").contains("link this console"));
+    assert!(refused(&mut server, &anna, "nobody").contains("no player"));
+    on_account(&db, &bare, "bert2", "Bert the Miner");
+    assert!(refused(&mut server, &anna, "Bert the Miner").contains("username"));
+}
+
+/// Two versions of the game that could not play together in the real one are not
+/// introduced, by either way in,
+/// and the one with the right code is told why.
+#[test]
+fn consoles_on_different_versions_are_not_introduced() {
+    let now = Instant::now();
+    let mut server = server();
+    let mut old = Console::new(0x1111_1111, "198.51.100.10:50000", "Grisu", 1);
+    let mut new = Console::new(0x2222_2222, "203.0.113.20:60000", "Steve", 2).playing("a1.2.0");
+    let mut fixed = Console::new(0x3333_3333, "203.0.113.30:60000", "Anna", 3).playing("a1.1.0");
+    // Protocol 5 named no version, and joins what it always could.
+    let mut silent = Console::new(0x4444_4444, "203.0.113.40:60000", "Bert", 4).at_protocol_5();
+    for console in [&mut old, &mut new, &mut fixed, &mut silent] {
+        console.log_in(&mut server, now);
+    }
+    let (session_id, code) = host(&old, &mut server, now);
+
+    assert_eq!(new.browse(&mut server, now), None);
+    for join_code in [Some(code), None] {
+        let join =
+            ClientMsg::JoinRequest { token: new.token, join_code, session_id, local_addr: None };
+        let ServerMsg::Error { reason } = new.say(&mut server, join, now) else {
+            panic!("another version was let in");
+        };
+        assert!(reason.contains("Alpha 1.1.2") && reason.contains("Alpha 1.2.0"), "{reason}");
+    }
+    for console in [&fixed, &silent] {
+        assert!(console.browse(&mut server, now).is_some());
+        let join = ClientMsg::JoinRequest {
+            token: console.token,
+            join_code: None,
+            session_id,
+            local_addr: None,
+        };
+        let out = server.handle(console.addr, &join.encode().unwrap(), now);
+        assert_eq!(out.len(), 2, "both ends are introduced: {out:?}");
+    }
+}
+
+/// Without this a console that was switched off is online for a minute more.
+#[test]
+fn a_goodbye_ends_everything_a_login_holds_and_is_not_answered() {
+    let now = Instant::now();
+    let s = std::time::Duration::from_secs;
+    let (mut server, db) = server_and_db();
+    let (anna, bert) = two_friends(&mut server, &db, now);
+    host(&anna, &mut server, now);
+    anna.still_playing(&mut server, now);
+    anna.still_playing(&mut server, now + s(10));
+
+    let bye = ClientMsg::Goodbye { token: anna.token }.encode().unwrap();
+    // Somebody else's address ends nothing, token or not.
+    assert!(server.handle(bert.addr, &bye, now + s(10)).is_empty());
+    assert_eq!(bert.friends(&mut server, now + s(10)).1[0].activity, Activity::Multiplayer);
+
+    assert!(server.handle(anna.addr, &bye, now + s(10)).is_empty());
+    assert_eq!(bert.friends(&mut server, now + s(10)).1[0].activity, Activity::Offline);
+    assert_eq!(server.directory.len(), 0, "the world it hosted is closed");
+    assert_eq!(db.playtime_for(&anna.identity).unwrap(), 10, "its seconds are written");
+    assert!(server.handle(anna.addr, &bye, now + s(10)).is_empty(), "nor is a second one");
+}
+
+/// They may cross on the way: a console that leaves and comes back is there.
+#[test]
+fn a_late_goodbye_does_not_end_the_login_after_it() {
+    let now = Instant::now();
+    let (mut server, db) = server_and_db();
+    let (mut anna, bert) = two_friends(&mut server, &db, now);
+    let bye = ClientMsg::Goodbye { token: anna.token }.encode().unwrap();
+    anna.log_in(&mut server, now);
+    assert!(server.handle(anna.addr, &bye, now).is_empty());
+    assert_eq!(bert.friends(&mut server, now).1[0].activity, Activity::Online);
+}
+
+#[test]
+fn a_player_who_hides_is_offline_to_friends_and_plays_as_before() {
+    let now = Instant::now();
+    let s = std::time::Duration::from_secs;
+    let (mut server, db) = server_and_db();
+    let (mut anna, bert) = two_friends(&mut server, &db, now);
+    let set = |server: &mut Rendezvous, anna: &Console, shown| {
+        let msg = ClientMsg::SetStatus { token: anna.token, shown };
+        assert_eq!(anna.say(server, msg, now), ServerMsg::StatusSet { shown });
+    };
+    let seen = |server: &mut Rendezvous| {
+        let f = bert.friends(server, now).1.remove(0);
+        (f.activity, f.port, f.version)
+    };
+    let offline = (Activity::Offline, String::new(), String::new());
+    set(&mut server, &anna, false);
+    assert_eq!(seen(&mut server), offline);
+    host(&anna, &mut server, now);
+    anna.still_playing(&mut server, now);
+    assert_eq!(anna.still_playing(&mut server, now + s(10)), (10, 10));
+    assert_eq!(seen(&mut server), offline);
+    assert_eq!(server.own_presence(&anna.identity).activity, Activity::Multiplayer);
+
+    set(&mut server, &anna, true);
+    assert_eq!(seen(&mut server).0, Activity::Multiplayer);
+
+    // It is the login's, and the next one has to ask again.
+    set(&mut server, &anna, false);
+    anna.log_in(&mut server, now);
+    assert_ne!(seen(&mut server), offline);
 }

@@ -13,10 +13,12 @@ use rand::RngCore;
 
 use crate::db::{Db, StatColumn};
 use crate::directory::{Directory, DirectoryError, Session};
-use crate::identity::account::{resolve_display_name, Identity};
+use crate::friends;
+use crate::identity::account::{resolve_display_name, AccountId, Identity};
 use crate::identity::auth::{AuthError, Challenge, Outcome, PublicKey};
 use crate::identity::platform_id::{Platform, PlatformId};
 use crate::identity::port::Port;
+use crate::identity::version::{play_together, GameVersion};
 use crate::net::network_of;
 use crate::relay::{self, Relay, RelayError};
 use crate::rendezvous::desktop::{Checked, DesktopLogins, PasswordLogin, NOT_FOR_US};
@@ -24,7 +26,10 @@ use crate::rendezvous::peers::Peers;
 use crate::rendezvous::punch::{candidates_for, Attempt, PunchState, Side, PUNCH_WINDOW};
 use crate::throttle::Allowances;
 use crate::web::linkcode;
-use crate::wire::msg::{Beside, ClientMsg, ServerMsg, MAX_SESSIONS, TOKEN_LEN};
+use crate::wire::msg::{
+    friends_state, Activity, Beside, ClientMsg, FriendInfo, ServerMsg, Standing, WorldKind,
+    MAX_SESSIONS, TOKEN_LEN,
+};
 use crate::wire::{WireError, GUEST_SAVES_SINCE, MAGIC};
 
 /// A console that has not been heard from in this long is forgotten.
@@ -50,6 +55,12 @@ pub const MAX_LOGINS_PER_ADDRESS: usize = 32;
 /// have to come back at once, then one every two seconds. A login is several
 /// writes with the control plane locked, and this is what bounds them.
 const LOGINS_PER_ADDRESS: (u32, Duration) = (64, Duration::from_secs(2));
+
+/// Questions about friends from one console. **Each reads the whole list from
+/// the database** with the control plane locked, so they are not free as a
+/// keepalive is: enough at once for every part of a full list, then one a
+/// second, where a console wants one every ten or more.
+const FRIENDS_PER_LOGIN: (u32, Duration) = (30, Duration::from_secs(1));
 
 /// What a token this server does not know is told, and one that is known but
 /// came from somewhere its console has not logged in. **No longer than the
@@ -82,15 +93,22 @@ pub struct Peer {
     pub port: Port,
     /// What its `Hello` said it speaks, which decides the messages it is sent.
     pub protocol: u16,
+    /// The version of the game it plays, when it said.
+    pub version: Option<GameVersion>,
     pub display_name: String,
     pub addr: SocketAddr,
     pub last_seen: Instant,
+    /// Its player is offline to everybody else, whatever they do. `SetStatus`.
+    pub hidden: bool,
     /// The session this console is a guest in, for cleanup when it goes quiet.
     pub joined: Option<u64>,
     /// When this console last said it was playing, and `None` between
     /// stretches. **The only clock playtime is measured against** -- it is this
     /// server's, so nothing a console sends can move it.
     pub last_play_ping: Option<Instant>,
+    /// The kind of world its last ping said it is in, `None` from one that does
+    /// not say. Read through `Rendezvous::activity_of`.
+    pub world: Option<WorldKind>,
     /// Who plays on this console beside its first player, as of its last ping.
     /// Only while `last_play_ping` is set, and never written down.
     pub beside: Vec<Beside>,
@@ -101,12 +119,22 @@ pub struct Peer {
     pub total_seconds: u32,
 }
 
+/// What a player is doing right now, for whoever may know. **Never from the
+/// database and never written to it.**
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Presence {
+    pub activity: Activity,
+    pub port: Option<Port>,
+    pub version: Option<GameVersion>,
+}
+
 /// A `Hello` waiting for its `Auth`.
 struct PendingLogin {
     challenge: Challenge,
     key: PublicKey,
     port: Port,
     protocol: u16,
+    version: Option<GameVersion>,
     at: Instant,
 }
 
@@ -197,6 +225,7 @@ pub struct Rendezvous {
     max_logins_per_address: usize,
     peers: Peers,
     logins: Allowances<IpAddr>,
+    friend_asks: Allowances<PlatformId>,
     desktop: Arc<DesktopLogins>,
     challenges: Challenges,
     /// Keyed by the session **and the guest**: two may be trying the same host
@@ -225,6 +254,7 @@ impl Rendezvous {
             max_logins_per_address: MAX_LOGINS_PER_ADDRESS,
             peers: Peers::default(),
             logins: Allowances::new(LOGINS_PER_ADDRESS.0, LOGINS_PER_ADDRESS.1),
+            friend_asks: Allowances::new(FRIENDS_PER_LOGIN.0, FRIENDS_PER_LOGIN.1),
             desktop: Arc::new(DesktopLogins::new(secret)),
             challenges: Challenges::default(),
             attempts: HashMap::new(),
@@ -266,6 +296,49 @@ impl Rendezvous {
             .of(identity)
             .filter(|p| p.last_play_ping.is_some())
             .map(|p| p.beside.as_slice())
+    }
+
+    /// What a player is doing, over all of their consoles: the most there is to
+    /// say about any of them. **For their friends**; whoever calls this has
+    /// checked that. A console that hides is not there.
+    pub fn presence<'a>(&self, consoles: impl IntoIterator<Item = &'a PlatformId>) -> Presence {
+        consoles
+            .into_iter()
+            .filter_map(|id| self.peers.of(id))
+            .filter(|peer| !peer.hidden)
+            .map(|peer| self.presence_of(peer))
+            .max_by_key(|p| p.activity)
+            .unwrap_or_default()
+    }
+
+    /// What one console is doing, **for its own player**, who is told even while
+    /// it hides from everybody else.
+    pub fn own_presence(&self, console: &PlatformId) -> Presence {
+        self.peers.of(console).map(|peer| self.presence_of(peer)).unwrap_or_default()
+    }
+
+    fn presence_of(&self, peer: &Peer) -> Presence {
+        Presence {
+            activity: self.activity_of(peer),
+            port: Some(peer.port),
+            version: peer.version.clone(),
+        }
+    }
+
+    fn activity_of(&self, peer: &Peer) -> Activity {
+        if peer.last_play_ping.is_none() {
+            return Activity::Online;
+        }
+        match peer.world {
+            Some(WorldKind::Singleplayer) => Activity::Singleplayer,
+            Some(WorldKind::Multiplayer) => Activity::Multiplayer,
+            // An older console does not say. What this server knows is whether
+            // it introduced it to anybody.
+            None if peer.joined.is_some() || self.directory.by_host(&peer.identity).is_some() => {
+                Activity::Multiplayer
+            }
+            None => Activity::Singleplayer,
+        }
     }
 
     /// Everybody in a session: its consoles, and whoever plays beside the
@@ -335,9 +408,17 @@ impl Rendezvous {
             }
         };
         match msg {
-            ClientMsg::Hello { protocol, identity, public_key, port } => {
-                let out =
-                    self.on_hello(from, protocol, &identity, &public_key, port.as_deref(), now);
+            ClientMsg::Hello { protocol, identity, public_key, port, version } => {
+                let version = version.as_deref().and_then(GameVersion::read);
+                let out = self.on_hello(
+                    from,
+                    protocol,
+                    &identity,
+                    &public_key,
+                    port.as_deref(),
+                    version,
+                    now,
+                );
                 unproven(datagram.len(), out)
             }
             ClientMsg::Auth { signature, platform_name } => {
@@ -356,11 +437,16 @@ impl Rendezvous {
             ),
             ClientMsg::Keepalive { token } => self.on_keepalive(from, &token, now),
             ClientMsg::StillPlaying { token } => {
-                self.on_still_playing(from, &token, Vec::new(), now)
+                self.on_still_playing(from, &token, None, Vec::new(), now)
             }
             ClientMsg::StillPlayingWith { token, beside } => {
-                self.on_still_playing(from, &token, beside, now)
+                self.on_still_playing(from, &token, None, beside, now)
             }
+            ClientMsg::StillPlayingIn { token, world, beside } => {
+                self.on_still_playing(from, &token, Some(world), beside, now)
+            }
+            ClientMsg::Goodbye { token } => self.on_goodbye(from, &token),
+            ClientMsg::SetStatus { token, shown } => self.on_set_status(from, &token, shown, now),
             ClientMsg::HostSession {
                 token, world_name, game, max_players, locked, local_addr,
             } => self.on_host(from, &token, world_name, game, max_players, locked, local_addr, now),
@@ -376,6 +462,15 @@ impl Rendezvous {
             }
             ClientMsg::RequestLinkCode { token } => self.on_link_code(from, &token, now),
             ClientMsg::Unlink { token } => self.on_unlink(from, &token, now),
+            ClientMsg::AskFriends { token, known, from: first } => {
+                self.on_ask_friends(from, &token, known, first, now)
+            }
+            ClientMsg::AddFriend { token, name } => {
+                self.on_change_friend(from, &token, &name, true, now)
+            }
+            ClientMsg::RemoveFriend { token, handle } => {
+                self.on_change_friend(from, &token, &handle, false, now)
+            }
         }
     }
 
@@ -414,6 +509,7 @@ impl Rendezvous {
         }]
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_hello(
         &mut self,
         from: SocketAddr,
@@ -421,6 +517,7 @@ impl Rendezvous {
         identity: &str,
         public_key: &[u8; 32],
         port: Option<&str>,
+        version: Option<GameVersion>,
         now: Instant,
     ) -> Vec<Outgoing> {
         let Ok(identity) = identity.parse::<PlatformId>() else {
@@ -449,7 +546,8 @@ impl Rendezvous {
         let port = Port::for_login(identity.platform(), port);
         let challenge = Challenge::issue(identity, SystemTime::now());
         let nonce = challenge.nonce;
-        self.challenges.insert(from, PendingLogin { challenge, key, port, protocol, at: now });
+        self.challenges
+            .insert(from, PendingLogin { challenge, key, port, protocol, version, at: now });
         vec![Outgoing {
             to: from,
             msg: ServerMsg::Challenge { nonce, reflexive: from },
@@ -463,7 +561,8 @@ impl Rendezvous {
         platform_name: Option<&str>,
         now: Instant,
     ) -> Vec<Outgoing> {
-        let Some(PendingLogin { challenge, key, port, protocol, .. }) = self.challenges.take(&from)
+        let Some(PendingLogin { challenge, key, port, protocol, version, .. }) =
+            self.challenges.take(&from)
         else {
             return vec![Outgoing {
                 to: from,
@@ -540,6 +639,7 @@ impl Rendezvous {
             challenge.identity,
             port,
             protocol,
+            version,
             display.label(),
             account_handle,
             first_claim,
@@ -605,6 +705,7 @@ impl Rendezvous {
         now: Instant,
     ) -> Vec<Outgoing> {
         let protocol = login.protocol;
+        let version = GameVersion::read(&login.version);
         let (account, port) = match checked {
             Checked::Right { account, port } => (account, port),
             Checked::Refused(reason) => {
@@ -644,6 +745,7 @@ impl Rendezvous {
             identity,
             port,
             protocol,
+            version,
             display.label(),
             account_handle,
             login.first_claim,
@@ -669,6 +771,7 @@ impl Rendezvous {
         identity: PlatformId,
         port: Port,
         protocol: u16,
+        version: Option<GameVersion>,
         display_name: String,
         account_handle: Option<String>,
         first_claim: bool,
@@ -708,11 +811,14 @@ impl Rendezvous {
                 identity: identity.clone(),
                 port,
                 protocol,
+                version,
                 display_name: display_name.clone(),
                 addr: from,
                 last_seen: now,
+                hidden: false,
                 joined,
                 last_play_ping: None,
+                world: None,
                 beside: Vec::new(),
                 owed_seconds: 0,
                 total_seconds,
@@ -781,7 +887,7 @@ impl Rendezvous {
     }
 
     /// Ends whatever login an identity has, for when the credential behind it
-    /// stopped being good. Its seconds are written first.
+    /// stopped being good, or its console said goodbye. Its seconds are written first.
     pub fn end_login(&mut self, identity: &PlatformId) {
         if let Some(token) = self.peers.token_of(identity) {
             self.leave(&token);
@@ -797,6 +903,38 @@ impl Rendezvous {
             self.relay.release(session.id);
             self.attempts.retain(|(id, _), _| *id != session.id);
         }
+    }
+
+    /// **From the address the login is at, like everything else said with a
+    /// token**, and by the token rather than the identity: one that arrives late
+    /// must not end the login that came after it. Never answered, or a goodbye
+    /// that was sent for a login already gone would be.
+    fn on_goodbye(&mut self, from: SocketAddr, token: &[u8; TOKEN_LEN]) -> Vec<Outgoing> {
+        let identity = self
+            .peers
+            .get(token)
+            .filter(|p| p.addr.ip() == from.ip())
+            .map(|p| p.identity.clone());
+        if let Some(identity) = identity {
+            self.end_login(&identity);
+        }
+        Vec::new()
+    }
+
+    fn on_set_status(
+        &mut self,
+        from: SocketAddr,
+        token: &[u8; TOKEN_LEN],
+        shown: bool,
+        now: Instant,
+    ) -> Vec<Outgoing> {
+        if let Err(out) = self.touch(from, token, now) {
+            return out;
+        }
+        if let Some(peer) = self.peers.get_mut(token) {
+            peer.hidden = !shown;
+        }
+        vec![Outgoing { to: from, msg: ServerMsg::StatusSet { shown } }]
     }
 
     fn on_keepalive(
@@ -830,11 +968,13 @@ impl Rendezvous {
     /// measure from, and inventing one would be inventing playtime.
     ///
     /// `beside` buys nothing either: four players at one console are credited
-    /// the seconds of the one who is logged in.
+    /// the seconds of the one who is logged in. Nor does `world`, which is for
+    /// the player's friends to see: a second in singleplayer is a second.
     fn on_still_playing(
         &mut self,
         from: SocketAddr,
         token: &[u8; TOKEN_LEN],
+        world: Option<WorldKind>,
         beside: Vec<Beside>,
         now: Instant,
     ) -> Vec<Outgoing> {
@@ -846,6 +986,7 @@ impl Rendezvous {
             return Vec::new();
         };
         peer.beside = beside;
+        peer.world = world;
         let (credited, mark) = match peer.last_play_ping {
             Some(previous) => {
                 let elapsed = now.saturating_duration_since(previous);
@@ -908,10 +1049,13 @@ impl Rendezvous {
             Ok(id) => id,
             Err(out) => return out,
         };
-        let host_name = self.peer(token).map(|p| p.display_name.clone()).unwrap_or_default();
+        let (host_name, version) = self
+            .peer(token)
+            .map(|p| (p.display_name.clone(), p.version.clone()))
+            .unwrap_or_default();
         match self.directory.open(
-            identity.clone(), host_name, world_name, game, max_players, locked, from, local_addr,
-            now,
+            identity.clone(), host_name, world_name, game, version, max_players, locked, from,
+            local_addr, now,
         ) {
             Ok(session) => {
                 let (id, code) = (session.id, session.join_code.clone());
@@ -953,10 +1097,14 @@ impl Rendezvous {
             Ok(id) => id,
             Err(out) => return out,
         };
+        let version = self.peer(token).and_then(|p| p.version.as_ref());
         let sessions = self
             .directory
             .browsable(game, &identity)
             .into_iter()
+            // One it could not play in is not worth a row. So the list needs no
+            // column for the version either.
+            .filter(|s| play_together(s.version.as_ref(), version))
             // No more than are sent: counting the people in one costs a look
             // at each of its players.
             .take(MAX_SESSIONS)
@@ -1005,6 +1153,21 @@ impl Rendezvous {
             Ok(session) => session.clone(),
             Err(e) => return Self::error(from, e.to_string()),
         };
+
+        // Told apart from "no such session", because the player was given a code
+        // that is right.
+        let version = self.peer(token).and_then(|p| p.version.as_ref());
+        if !play_together(session.version.as_ref(), version) {
+            let named = |v: Option<&GameVersion>| v.map(ToString::to_string).unwrap_or_default();
+            return Self::error(
+                from,
+                format!(
+                    "that world is on {}, and you play {}",
+                    named(session.version.as_ref()),
+                    named(version)
+                ),
+            );
+        }
 
         let Some(host_peer) = self.peers.of(&session.host).cloned() else {
             return Self::error(from, "the host is not connected");
@@ -1278,6 +1441,106 @@ impl Rendezvous {
         }
     }
 
+    /// The account behind a login, for what only an account has. **Read each
+    /// time**, because a console is linked on the website while it is logged in
+    /// here. A console that asks too often gets no answer, and asks again.
+    fn account_asking(
+        &mut self,
+        from: SocketAddr,
+        token: &[u8; TOKEN_LEN],
+        now: Instant,
+    ) -> Result<AccountId, Vec<Outgoing>> {
+        let identity = self.touch(from, token, now)?;
+        if !self.friend_asks.spend(identity.clone(), now) {
+            return Err(Vec::new());
+        }
+        match self.db.identity(&identity) {
+            Ok(Some(Identity { account: Some(account), .. })) => Ok(account),
+            Ok(_) => Err(Self::error(from, "link this console to an account to have friends")),
+            Err(e) => Err(Self::error(from, friends::reason(&e))),
+        }
+    }
+
+    /// **The whole list is made and then mostly not sent**: a console that holds
+    /// it already is told so, whoever came online in between included, and that
+    /// is what makes asking often cheap for it.
+    fn on_ask_friends(
+        &mut self,
+        from: SocketAddr,
+        token: &[u8; TOKEN_LEN],
+        known: u32,
+        first: u8,
+        now: Instant,
+    ) -> Vec<Outgoing> {
+        let account = match self.account_asking(from, token, now) {
+            Ok(account) => account,
+            Err(out) => return out,
+        };
+        let list = match friends::list(&self.db, account) {
+            Ok(list) => list,
+            Err(e) => return Self::error(from, friends::reason(&e)),
+        };
+        let mut rows: Vec<FriendInfo> = list
+            .into_iter()
+            .map(|f| {
+                let presence = self.presence(&f.consoles);
+                FriendInfo {
+                    handle: f.player.handle,
+                    name: f.player.name,
+                    standing: f.standing,
+                    activity: presence.activity,
+                    port: presence.port.map(|p| p.tag().to_string()).unwrap_or_default(),
+                    version: presence.version.map(|v| v.tag().to_string()).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let Ok(state) = friends_state(&rows) else {
+            return Vec::new();
+        };
+        let msg = if known == state {
+            ServerMsg::FriendsSame { state }
+        } else {
+            // Within a `u8` by the limits in `friends`.
+            let total = rows.len().min(u8::MAX as usize) as u8;
+            let friends = rows.split_off((first as usize).min(rows.len()));
+            ServerMsg::Friends { state, total, from: first, friends }
+        };
+        vec![Outgoing { to: from, msg }]
+    }
+
+    fn on_change_friend(
+        &mut self,
+        from: SocketAddr,
+        token: &[u8; TOKEN_LEN],
+        name: &str,
+        add: bool,
+        now: Instant,
+    ) -> Vec<Outgoing> {
+        let account = match self.account_asking(from, token, now) {
+            Ok(account) => account,
+            Err(out) => return out,
+        };
+        let changed = if add {
+            friends::find_one(&self.db, name)
+                .and_then(|p| Ok((friends::add(&self.db, account, p.id)?, p)))
+        } else {
+            // By username only: a console removes a row it was sent.
+            friends::by_handle(&self.db, name)
+                .and_then(|p| p.ok_or_else(|| friends::FriendError::Nobody.into()))
+                .and_then(|p| {
+                    friends::remove(&self.db, account, p.id)?;
+                    Ok((Standing::None, p))
+                })
+        };
+        match changed {
+            Ok((standing, p)) => vec![Outgoing {
+                to: from,
+                msg: ServerMsg::FriendStanding { handle: p.handle, name: p.name, standing },
+            }],
+            Err(e) => Self::error(from, friends::reason(&e)),
+        }
+    }
+
     /// Writes out every second every console is still holding. **For a clean
     /// shutdown**, which would otherwise lose up to [`PLAYTIME_FLUSH`] seconds
     /// per player -- a crash is allowed to cost that, an orderly stop is not.
@@ -1335,6 +1598,7 @@ impl Rendezvous {
         }
         self.challenges.sweep(now);
         self.logins.sweep(now);
+        self.friend_asks.sweep(now);
         self.desktop.sweep(now);
         self.directory.sweep(now);
         self.relay.sweep(now);
@@ -1378,7 +1642,7 @@ mod tests {
             let from = SocketAddr::from((n.to_be_bytes(), 9));
             let challenge = Challenge::issue(identity.clone(), SystemTime::now());
             let port = Port::for_login(Platform::Cafe, None);
-            challenges.insert(from, PendingLogin { challenge, key, port, protocol: 8, at });
+            challenges.insert(from, PendingLogin { challenge, key, port, protocol: 8, version: None, at });
             (challenges.by_addr.len(), challenges.order.len())
         };
         // The same address over and over is held to it too.

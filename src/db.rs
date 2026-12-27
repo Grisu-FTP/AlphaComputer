@@ -16,6 +16,7 @@ use crate::identity::auth::PublicKey;
 use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
 use crate::identity::port::Port;
+use crate::rendezvous::server::Presence;
 use crate::wire::msg::Beside;
 use crate::wire::msg::{AccountSave, SaveId, SaveProfile};
 
@@ -69,10 +70,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 10,
         sql: include_str!("../migrations/0010_login_key.sql"),
     },
+    Migration {
+        version: 11,
+        sql: include_str!("../migrations/0011_friends.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// Applies whatever is missing.
 ///
@@ -1061,6 +1066,8 @@ pub struct ConsoleRow {
     /// no world. **Never from the database**: the control plane knows it and
     /// forgets it, see `Rendezvous::playing_with`.
     pub playing: Option<Vec<Beside>>,
+    /// The same, for what it is playing.
+    pub presence: Presence,
 }
 
 /// One console an account has played on, as the profile's "Plays on" list

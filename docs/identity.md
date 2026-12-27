@@ -433,6 +433,24 @@ sixteen random bytes each (migration 8), and say only "the same one as before".
   saves that bare console left in other people's worlds, as they get its hours;
   a linked account's are out of reach, because the rebind cuts the link.
 
+## Friends
+
+**Friends are accounts, never consoles** (`src/friends.rs`, migration 11). A
+console's identity can be taken by whoever knows its friend code, by the rebind
+rule above, and its friends would go with it.
+
+- **Nobody is shown another player's identity**, friends included. It is all it
+  takes to claim it. A friend is a username, a display name, a port and a version.
+- **Whether somebody is online is for their friends**, and for themselves. A
+  request shows nothing until it is accepted.
+- `/player/<name>` is public, and has the names, the hours and the kinds of
+  console they were played on. Not the consoles' ids, not their friend-list
+  names, not the email, and not that the player is online.
+- **The page is at the username.** A display name leads there. Usernames are
+  looked up first, so taking somebody's username as a display name does not get
+  their page; when several players have a display name they are listed.
+- **Declining is not blocking**: the same player may ask again.
+
 ## Playtime
 
 Hours played are **counted by this server from its own clock**, never taken from

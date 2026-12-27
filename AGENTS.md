@@ -21,7 +21,8 @@ sent back out, deleted. Never decompress, parse or validate one here.
   is `OLDEST_PROTOCOL`: the server still reads protocol 5, because 6 only
   appended a field to the `Hello`s and the version picks their layout, and 7
   only added a message that older consoles are not sent. 9 only changed the password
-  login, which no console sends. Raise it with
+  login, which no console sends. 10 appended to the `Hello`s again and added
+  messages. Raise it with
   `PROTOCOL` the next time any other message changes.
 - [docs/transfer.md](docs/transfer.md) before changing `src/transfer/`. It has
   its own `TRANSFER_PROTOCOL`; bump that one, not `wire::PROTOCOL`.
@@ -57,6 +58,12 @@ sent back out, deleted. Never decompress, parse or validate one here.
 - **A player beside a console's first is a name in memory and nothing more**: no
   identity, no hours, no row, and no place taken in a session. See
   docs/protocol.md, "Players beside the first".
+- **An identity is never shown to another player**, not on a page and not in a
+  datagram: a friend code is all it takes to claim one. Friends are accounts.
+  Whether somebody is online is for their friends only, and for nobody while
+  their console hides it (`Peer::hidden`).
+- **A version of the game is compared and never understood**
+  (`identity::version`). One that is missing plays with every other.
 - **Schema changes are migrations, never edits.** Add an entry to `MIGRATIONS`
   with the next version; do not touch one that has shipped. `CREATE TABLE IF NOT
   EXISTS` silently skips an existing table and the next statement then fails on a
@@ -70,7 +77,7 @@ sent back out, deleted. Never decompress, parse or validate one here.
 ## Tests
 
 ```sh
-cargo test              # 282, all of them fast
+cargo test              # 310, all of them fast
 cargo clippy --all-targets
 ```
 
@@ -106,10 +113,15 @@ Name a test after the property it defends, not the function it calls —
   (the Switch 2 build) `alphaswitch2` as its port; it has passed its host
   suite against `kAcHelloSwitch`/`kAcHelloSwitch2` but not reached this
   server from a console.
+- **The rest of the console half of protocol 10**: `StillPlayingIn` from a
+  singleplayer world, and friends. docs/protocol.md says
+  what a port has to do.
+- **Achievements and stats** from singleplayer worlds. They need messages that are
+  acknowledged, not fields on the ping; docs/protocol.md, "Singleplayer worlds".
+- **Blocking a player.** A declined request can be sent again.
 - The console-side `StillPlaying` ping and the "total hours played" the
   `PlaytimeAck` carries for a port's own home screen. The server sends the
   number; nothing reads it yet.
-- Friend lists: the table exists, nothing reads or writes it.
 - Copies over local wireless never touch this server and are not counted in
   "Worlds transferred"; only downloads on the transfer port are.
 - **A console is not told that its shared world was given up** for want of
@@ -137,8 +149,7 @@ two implementations honest and both should be kept working:
   prints this encoder's bytes for every message, and the console's test suite
   asserts its own encoder produces them and its decoder reads them back. The
   transfer port's frames are in the same file. **Re-run it whenever
-  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves.** The file there is still at
-  protocol 8, which this server reads; take it to 9 together with `kProtocol`. The
+  `wire::PROTOCOL` or `TRANSFER_PROTOCOL` moves**, together with `kProtocol`. The
   three ports share the one file through their `AlphaCore/` submodule.
 - `./build-host/3dalpha --online <server> host` and `... join <code>` in that
   repository drive two consoles through this server for real -- login,

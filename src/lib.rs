@@ -1,6 +1,7 @@
 pub mod config;
 pub mod db;
 pub mod directory;
+pub mod friends;
 pub mod identity;
 pub mod net;
 pub mod relay;

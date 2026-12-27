@@ -5,9 +5,12 @@
 //! the thing it renders. Everything interpolated goes through [`escape`].
 
 use crate::db::{ConsoleRow, PlayStats, PlayedOn, Totals};
+use crate::friends::Player;
 use crate::identity::account::{Account, DisplayName, Identity, MAX_DISPLAY_NAME_LEN};
 use crate::identity::platform_id::Platform;
 use crate::identity::port::Port;
+use crate::rendezvous::server::Presence;
+use crate::wire::msg::{Activity, Standing};
 
 /// Escapes text for HTML element and attribute context.
 ///
@@ -72,7 +75,7 @@ table.ports td{border:0;padding:2px 8px;font-size:13px}
 
 pub fn shell(title: &str, logged_in: bool, body: &str) -> String {
     let nav = if logged_in {
-        r#"<a href="/">Home</a><a href="/me">Profile</a><a href="/settings">Settings</a><form method="post" action="/logout"><button class="link">Sign out</button></form>"#
+        r#"<a href="/">Home</a><a href="/me">Profile</a><a href="/friends">Friends</a><a href="/settings">Settings</a><form method="post" action="/logout"><button class="link">Sign out</button></form>"#
     } else {
         r#"<a href="/">Home</a><a href="/login">Sign in</a><a href="/register">Register</a>"#
     };
@@ -301,6 +304,13 @@ pub fn profile(
         ));
     }
 
+    if let Some(account) = account {
+        out.push_str(&format!(
+            r#"<p class="tag">What other players see: <a href="/player/{0}">/player/{0}</a></p>"#,
+            escape(account.handle.as_str()),
+        ));
+    }
+
     out.push_str(&playing_now(&heading, consoles));
 
     out.push_str(&format!(
@@ -390,12 +400,13 @@ fn playing_now(player: &str, consoles: &[ConsoleRow]) -> String {
         let platform = row.identity.platform_id.platform();
         let port = port_of(platform, row.identity.last_port);
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{player}</td></tr>",
+            r#"<tr><td>{}</td><td>{player}</td><td class="tag">{}</td></tr>"#,
             escape(port.console_label(platform)),
+            status(&row.presence),
         ));
         for b in beside {
             rows.push_str(&format!(
-                r#"<tr><td></td><td>{}{}</td></tr>"#,
+                r#"<tr><td></td><td>{}{}</td><td></td></tr>"#,
                 escape(&b.name),
                 if b.guest { r#" <span class="tag">guest</span>"# } else { "" },
             ));
@@ -406,8 +417,184 @@ fn playing_now(player: &str, consoles: &[ConsoleRow]) -> String {
     }
     format!(
         r#"<h2>Playing now</h2><div class="panel"><table>
-<tr><th>Console</th><th>Player</th></tr>{rows}</table></div>"#
+<tr><th>Console</th><th>Player</th><th></th></tr>{rows}</table></div>"#
     )
+}
+
+/// "Singleplayer &middot; a1.1.2 &middot; 3DAlpha". Escaped.
+fn status(p: &Presence) -> String {
+    let activity = match p.activity {
+        Activity::Offline => return "Offline".into(),
+        Activity::Online => "Online",
+        Activity::Singleplayer => "Singleplayer",
+        Activity::Multiplayer => "Multiplayer",
+    };
+    let mut parts = vec![activity.to_string()];
+    parts.extend(p.version.as_ref().map(|v| escape(v.tag())));
+    parts.extend(p.port.map(|port| escape(port.label())));
+    parts.join(" &middot; ")
+}
+
+/// Who is looking at a player's page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    /// Nobody with an account.
+    Stranger,
+    Yourself,
+    Other(Standing),
+}
+
+/// What a button that changes a friendship says and does.
+fn friend_button(action: &str, handle: &str, label: &str, quiet: bool) -> String {
+    format!(
+        r#"<form method="post" action="/friends/{action}" style="display:inline;margin:0 8px 0 0">
+<input type="hidden" name="handle" value="{}">
+<button{} type="submit">{label}</button></form>"#,
+        escape(handle),
+        if quiet { r#" class="quiet""# } else { "" },
+    )
+}
+
+fn friend_buttons(handle: &str, standing: Standing) -> String {
+    match standing {
+        Standing::None => friend_button("add", handle, "Add friend", false),
+        Standing::Friends => friend_button("remove", handle, "Remove", true),
+        Standing::YouAsked => friend_button("remove", handle, "Take back request", true),
+        Standing::TheyAsked => {
+            friend_button("add", handle, "Accept", false)
+                + &friend_button("remove", handle, "Decline", true)
+        }
+    }
+}
+
+/// A player's page, as anybody may see it.
+///
+/// **No identity, no friend-list name and no guest is on it.** A friend code is
+/// enough to take a console's identity (docs/identity.md), a console's own name
+/// was given to that console's friends, and so the consoles are only counted
+/// here by kind. `presence` is `None` for whoever may not know it.
+pub fn player(
+    player: &Player,
+    relation: Relation,
+    presence: Option<&Presence>,
+    played_on: &[PlayedOn],
+) -> String {
+    let mut out = format!(
+        r#"<h1>{}</h1><p class="sub"><code>{}</code></p>"#,
+        escape(&player.name),
+        escape(&player.handle),
+    );
+    if let Some(presence) = presence {
+        out.push_str(&format!("<p>{}</p>", status(presence)));
+    }
+    out.push_str(&match relation {
+        Relation::Stranger => {
+            r#"<p class="tag"><a href="/login">Sign in</a> to add friends.</p>"#.to_string()
+        }
+        Relation::Yourself => {
+            r#"<p class="tag">This is you. Only your friends see whether you are online.</p>"#
+                .to_string()
+        }
+        Relation::Other(standing) => friend_buttons(&player.handle, standing),
+    });
+
+    let seconds: i64 = played_on.iter().map(|p| p.seconds).sum();
+    out.push_str(&format!(
+        r#"<h2>Play</h2><div class="panel"><table>
+<tr><th>Hours played</th><td class="num">{}</td></tr>"#,
+        hours(seconds)
+    ));
+    for (label, seconds) in hours_per_console(played_on) {
+        out.push_str(&format!(
+            r#"<tr><td>{}</td><td class="num">{}</td></tr>"#,
+            escape(label),
+            hours(seconds)
+        ));
+    }
+    out.push_str("</table></div>");
+    out
+}
+
+/// Several players of one display name, told apart by their usernames.
+pub fn players(name: &str, found: &[Player]) -> String {
+    let mut out = format!(
+        r#"<h1>Players called {}</h1><div class="panel"><table>
+<tr><th>Name</th><th>Username</th></tr>"#,
+        escape(name)
+    );
+    for p in found {
+        out.push_str(&format!("<tr><td>{}</td><td><code>{}</code></td></tr>", link(p), escape(&p.handle)));
+    }
+    out.push_str("</table></div>");
+    out
+}
+
+fn link(p: &Player) -> String {
+    format!(r#"<a href="/player/{}">{}</a>"#, escape(&p.handle), escape(&p.name))
+}
+
+/// Friends, and the requests that are waiting either way.
+pub fn friends(rows: &[(Player, Standing, Presence)], error: Option<&str>) -> String {
+    let mut out = String::from("<h1>Friends</h1>");
+    if let Some(e) = error {
+        out.push_str(&format!(r#"<p class="err">{}</p>"#, escape(e)));
+    }
+    out.push_str(
+        r#"<div class="panel"><form method="get" action="/player">
+<label for="name">Find a player by username or display name</label>
+<input id="name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+<p><button type="submit">Find</button></p>
+</form></div>"#,
+    );
+    for (standing, title) in [
+        (Standing::TheyAsked, "Asking to be friends"),
+        (Standing::Friends, "Your friends"),
+        (Standing::YouAsked, "Waiting for an answer"),
+    ] {
+        let mut group: Vec<_> = rows.iter().filter(|(_, s, _)| *s == standing).collect();
+        if group.is_empty() {
+            if standing == Standing::Friends {
+                out.push_str(r#"<h2>Your friends</h2><p class="tag">Nobody yet.</p>"#);
+            }
+            continue;
+        }
+        // Whoever is playing first; by username within that, as they came.
+        group.sort_by_key(|(_, _, presence)| std::cmp::Reverse(presence.activity));
+        out.push_str(&format!(r#"<h2>{title}</h2><div class="panel"><table>"#));
+        for (p, _, presence) in group {
+            out.push_str(&format!(
+                r#"<tr><td>{}</td><td><code>{}</code></td><td class="tag">{}</td><td>{}</td></tr>"#,
+                link(p),
+                escape(&p.handle),
+                if standing == Standing::Friends { status(presence) } else { String::new() },
+                friend_buttons(&p.handle, standing),
+            ));
+        }
+        out.push_str("</table></div>");
+    }
+    out
+}
+
+/// Hours per kind of console rather than per namespace, so a Switch and a
+/// Switch 2 are two entries. In namespace order, then by name ("Nintendo
+/// Switch" before "Nintendo Switch 2"), so it reads the same whatever was
+/// played first.
+fn hours_per_console(played_on: &[PlayedOn]) -> Vec<(&'static str, i64)> {
+    let mut out: Vec<((Platform, &'static str), i64)> = Vec::new();
+    for entry in played_on {
+        let key = console_of(entry);
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, seconds)) => *seconds += entry.seconds,
+            None => out.push((key, entry.seconds)),
+        }
+    }
+    out.sort_by_key(|(key, _)| *key);
+    out.into_iter().map(|((_, label), seconds)| (label, seconds)).collect()
+}
+
+fn console_of(p: &PlayedOn) -> (Platform, &'static str) {
+    let platform = p.platform_id.platform();
+    (platform, port_of(platform, p.port).console_label(platform))
 }
 
 /// **"Plays on"** &mdash; every console this player has ever played on, with the
@@ -425,25 +612,9 @@ this player has not been online on a console.</p></div>"#,
         );
     }
 
-    // Per console rather than per namespace, so a Switch and a Switch 2 are
-    // two entries. In namespace order, then by name ("Nintendo Switch" before
-    // "Nintendo Switch 2"), so it reads the same whatever was played first.
-    let console_of = |p: &PlayedOn| {
-        let platform = p.platform_id.platform();
-        (platform, port_of(platform, p.port).console_label(platform))
-    };
-    let mut per_console: Vec<((Platform, &str), i64)> = Vec::new();
-    for entry in played_on {
-        let key = console_of(entry);
-        match per_console.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, seconds)) => *seconds += entry.seconds,
-            None => per_console.push((key, entry.seconds)),
-        }
-    }
-    per_console.sort_by_key(|(key, _)| *key);
-    let summary: Vec<String> = per_console
-        .iter()
-        .map(|((_, label), seconds)| format!("{} ({} h)", escape(label), hours(*seconds)))
+    let summary: Vec<String> = hours_per_console(played_on)
+        .into_iter()
+        .map(|(label, seconds)| format!("{} ({} h)", escape(label), hours(seconds)))
         .collect();
 
     let mut out = format!(
@@ -623,6 +794,7 @@ mod tests {
             ports: Vec::new(),
             // A guest's name is typed by whoever holds the gamepad.
             playing: Some(vec![Beside { name: "<b>Guest</b>".into(), guest: true }]),
+            presence: Presence::default(),
         };
         let html = profile(&name, None, &[row], &played_on);
         assert!(!html.contains("<img src=x"), "{html}");
@@ -634,6 +806,25 @@ mod tests {
         let (_, plays_on) = html.split_once("Plays on").expect("the section renders");
         assert!(!plays_on.contains("<img src=x"), "{plays_on}");
         assert!(plays_on.contains("&lt;img src=x"), "{plays_on}");
+    }
+
+    /// Both names on these pages are chosen by their player.
+    #[test]
+    fn a_hostile_display_name_cannot_inject_into_a_friends_pages() {
+        let p = Player {
+            id: crate::identity::account::AccountId(1),
+            handle: "mallory".into(),
+            name: r#""><script>x</script>"#.into(),
+        };
+        let other = Relation::Other(Standing::TheyAsked);
+        for html in [
+            player(&p, other, Some(&Presence::default()), &[]),
+            players(&p.name, &[p.clone(), p.clone()]),
+            friends(&[(p.clone(), Standing::Friends, Presence::default())], Some(&p.name)),
+        ] {
+            assert!(!html.contains("<script"), "{html}");
+            assert!(html.contains("&lt;script&gt;"), "{html}");
+        }
     }
 
     #[test]
@@ -802,6 +993,7 @@ mod tests {
             stats: PlayStats::default(),
             ports: vec![(Port::AlphaSwitch2, 5400), (Port::Other, 360)],
             playing: None,
+            presence: Presence::default(),
         };
         let html = profile(&name, None, &[row], &[]);
         assert!(!html.contains("Last port"), "{html}");

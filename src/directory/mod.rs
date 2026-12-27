@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use rand::Rng;
 
 use crate::identity::platform_id::PlatformId;
+use crate::identity::version::GameVersion;
 
 /// An alphabet with no character pairs a player can confuse on a 3DS screen:
 /// no `O`/`0`, no `I`/`1`, no `U` (which reads as `V` in the game's font).
@@ -50,6 +51,8 @@ pub struct Session {
     /// Which port is hosting. Kept as a string so a new port does not need a
     /// server change to appear in the list.
     pub game: String,
+    /// The version of the game it is played on, when its host said.
+    pub version: Option<GameVersion>,
     pub max_players: u8,
     pub locked: bool,
     /// The host's addresses, as candidates for the punch.
@@ -115,6 +118,7 @@ impl Directory {
         host_name: String,
         world_name: String,
         game: String,
+        version: Option<GameVersion>,
         max_players: u8,
         locked: bool,
         host_reflexive: SocketAddr,
@@ -137,6 +141,7 @@ impl Directory {
             host_name,
             world_name,
             game,
+            version,
             max_players: max_players.max(2),
             locked,
             host_reflexive,
@@ -317,6 +322,7 @@ mod tests {
             "Host".into(),
             "New World".into(),
             "3ds".into(),
+            None,
             4,
             false,
             addr("203.0.113.1:40000"),
@@ -415,7 +421,7 @@ mod tests {
         let guest = id(0x2222_2222);
         let session = dir
             .open(
-                host.clone(), "H".into(), "W".into(), "3ds".into(), 4, true,
+                host.clone(), "H".into(), "W".into(), "3ds".into(), None, 4, true,
                 addr("203.0.113.1:40000"), None, now,
             )
             .unwrap()
@@ -479,7 +485,7 @@ mod tests {
         let open_one = open(&mut dir, id(0x1111_1111), now);
         let locked = dir
             .open(
-                id(0x2222_2222), "H".into(), "W".into(), "3ds".into(), 4, true,
+                id(0x2222_2222), "H".into(), "W".into(), "3ds".into(), None, 4, true,
                 addr("203.0.113.2:40000"), None, now,
             )
             .unwrap()
@@ -487,7 +493,7 @@ mod tests {
         let mine = open(&mut dir, viewer.clone(), now);
         let other_game = dir
             .open(
-                id(0x4444_4444), "H".into(), "W".into(), "wiiu".into(), 4, false,
+                id(0x4444_4444), "H".into(), "W".into(), "wiiu".into(), None, 4, false,
                 addr("203.0.113.4:40000"), None, now,
             )
             .unwrap()
@@ -510,7 +516,7 @@ mod tests {
         open(&mut dir, id(0x1111_1111), now);
         open(&mut dir, id(0x2222_2222), now);
         let full = dir.open(
-            id(0x3333_3333), "H".into(), "W".into(), "3ds".into(), 4, false,
+            id(0x3333_3333), "H".into(), "W".into(), "3ds".into(), None, 4, false,
             addr("203.0.113.3:40000"), None, now,
         );
         assert!(matches!(full, Err(DirectoryError::AtCapacity)));

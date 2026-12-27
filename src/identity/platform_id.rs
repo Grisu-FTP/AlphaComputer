@@ -89,6 +89,10 @@ pub enum Platform {
     /// a device-scoped `u-...` hash of the local account, or -- reserved, never
     /// sent yet -- a 12-digit friend code. See the module header.
     Nx,
+    /// PlayStation Vita and PlayStation TV, for AlphaVita. One **console**: the
+    /// ID is a device-scoped `u-...` hash of its OpenPSID, the only shape there
+    /// is. Two players sharing a Vita share the identity.
+    Vita,
     /// A console with no namespace of its own: anything not listed above. The
     /// ID is the device-scoped `u-<32 hex>` and nothing more -- this server
     /// cannot say what the console is, and does not need to. **A console that
@@ -107,6 +111,7 @@ impl Platform {
             Platform::Cafe => "wiiu",
             Platform::Pc => "pc",
             Platform::Nx => "switch",
+            Platform::Vita => "vita",
             Platform::Other => "other",
         }
     }
@@ -117,6 +122,7 @@ impl Platform {
             "wiiu" => Some(Platform::Cafe),
             "pc" => Some(Platform::Pc),
             "switch" => Some(Platform::Nx),
+            "vita" => Some(Platform::Vita),
             "other" => Some(Platform::Other),
             _ => None,
         }
@@ -124,8 +130,14 @@ impl Platform {
 
     /// Every namespace, so that a migration or an admin page can enumerate
     /// them without a hand-maintained second list going stale.
-    pub const ALL: [Platform; 5] =
-        [Platform::Ctr, Platform::Cafe, Platform::Pc, Platform::Nx, Platform::Other];
+    pub const ALL: [Platform; 6] = [
+        Platform::Ctr,
+        Platform::Cafe,
+        Platform::Pc,
+        Platform::Nx,
+        Platform::Vita,
+        Platform::Other,
+    ];
 
     /// The console's name, for a page a person reads. The tag is the key and
     /// stays the key; this is the label beside it.
@@ -135,6 +147,7 @@ impl Platform {
             Platform::Cafe => "Wii U",
             Platform::Pc => "PC",
             Platform::Nx => "Nintendo Switch",
+            Platform::Vita => "PlayStation Vita",
             Platform::Other => "Other",
         }
     }
@@ -149,6 +162,7 @@ impl Platform {
             Platform::Cafe => Port::AlphaU,
             Platform::Pc => Port::Alphax64,
             Platform::Nx => Port::AlphaSwitch,
+            Platform::Vita => Port::AlphaVita,
             Platform::Other => Port::Other,
         }
     }
@@ -187,6 +201,8 @@ pub enum IdError {
     SwitchUserId,
     #[error("an `other` id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters")]
     OtherUserId,
+    #[error("a Vita id is `{WII_U_USER_PREFIX}` and exactly {WII_U_USER_HEX} hex characters")]
+    VitaUserId,
     #[error("a Switch friend code is decimal digits only")]
     SwitchCodeNotNumeric,
     #[error("a 3DS friend code is decimal digits only")]
@@ -227,7 +243,8 @@ impl PlatformId {
             Platform::Cafe => canonical_wii_u_id(raw)?,
             Platform::Pc => canonical_handle(raw)?,
             Platform::Nx => canonical_switch_id(raw)?,
-            Platform::Other => canonical_other_id(raw)?,
+            Platform::Vita => canonical_device_id(raw).ok_or(IdError::VitaUserId)?,
+            Platform::Other => canonical_device_id(raw).ok_or(IdError::OtherUserId)?,
         };
         Ok(Self { platform, id })
     }
@@ -255,7 +272,7 @@ impl PlatformId {
             Platform::Cafe => self.id.parse().ok(),
             // Not a principal ID: neither Switch shape has a 32-bit number
             // behind it.
-            Platform::Pc | Platform::Nx | Platform::Other => None,
+            Platform::Pc | Platform::Nx | Platform::Vita | Platform::Other => None,
         }
     }
 
@@ -279,7 +296,11 @@ impl PlatformId {
             Platform::Nx if self.id.len() == 12 => {
                 format!("SW-{}-{}-{}", &self.id[0..4], &self.id[4..8], &self.id[8..12])
             }
-            Platform::Nx | Platform::Cafe | Platform::Pc | Platform::Other => self.id.clone(),
+            Platform::Nx
+            | Platform::Cafe
+            | Platform::Pc
+            | Platform::Vita
+            | Platform::Other => self.id.clone(),
         }
     }
 }
@@ -329,16 +350,13 @@ fn canonical_friend_code(raw: &str) -> Result<String, IdError> {
     Ok(digits)
 }
 
-/// The catch-all namespace's only shape: `other:u-<32 hex>`. Folded so
-/// `U-ABCD` and `u-abcd` are one id, like the other two device-scoped forms.
-fn canonical_other_id(raw: &str) -> Result<String, IdError> {
+/// The only shape of `vita:` and `other:`: `u-<32 hex>`. Folded so `U-ABCD` and
+/// `u-abcd` are one id, like the other device-scoped forms.
+fn canonical_device_id(raw: &str) -> Option<String> {
     let folded = raw.trim().to_ascii_lowercase();
-    match folded.strip_prefix(WII_U_USER_PREFIX) {
-        Some(hex) if hex.len() == WII_U_USER_HEX && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Ok(folded)
-        }
-        _ => Err(IdError::OtherUserId),
-    }
+    let hex = folded.strip_prefix(WII_U_USER_PREFIX)?;
+    let whole = hex.len() == WII_U_USER_HEX && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    whole.then_some(folded)
 }
 
 /// A Switch identity, in either of the two shapes `switch:` allows.

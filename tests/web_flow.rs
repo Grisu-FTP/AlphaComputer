@@ -18,7 +18,7 @@ use alphacomputer::identity::platform_id::{
 use alphacomputer::rendezvous::server::Rendezvous;
 use alphacomputer::web::linkcode;
 use alphacomputer::web::routes::{router, WebState};
-use alphacomputer::wire::msg::{Beside, ClientMsg, ServerMsg};
+use alphacomputer::wire::msg::{Beside, ClientMsg, ServerMsg, WorldKind};
 use alphacomputer::identity::sealed;
 
 struct Site {
@@ -570,7 +570,7 @@ async fn a_profile_shows_who_is_playing_beside_the_player_while_they_do() {
         site.rendezvous.lock().unwrap().handle(from, &msg.encode().unwrap(), now).remove(0).msg
     };
     let key = send(sealed::ask(&[7; 32]));
-    let hello = sealed::answer(&[7; 32], &key, "Grisu", "a good long password", "alphax64");
+    let hello = sealed::answer(&[7; 32], &key, "Grisu", "a good long password", "alphax64", "a1.1.2");
     let ServerMsg::AuthOk { token, .. } = send(hello.unwrap()) else { panic!("the login is good") };
     let (_, body, _) = site.get("/me", Some(&owner)).await;
     assert!(!body.contains("Playing now"), "logged in is not playing: {body}");
@@ -589,4 +589,90 @@ async fn a_profile_shows_who_is_playing_beside_the_player_while_they_do() {
     let (_, body, _) = site.get("/me", Some(&owner)).await;
     assert!(body.contains("Playing now"), "{body}");
     assert!(!body.contains("Guest &lt;1&gt;"), "{body}");
+}
+
+impl Site {
+    /// Registers somebody and returns their session.
+    async fn registered(&self, handle: &str, display: &str) -> String {
+        let form = format!("username={handle}&display={display}&email={handle}%40example.com&password=pw&confirm=pw");
+        self.post("/register", &form, None).await.2.expect("registering signs you in")
+    }
+
+    /// `Location`, for the pages that lead to another.
+    async fn leads_to(&self, uri: &str) -> Option<String> {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = self.app.clone().oneshot(req).await.unwrap();
+        response.headers().get(header::LOCATION).map(|v| v.to_str().unwrap().to_string())
+    }
+}
+
+#[tokio::test]
+async fn a_player_is_found_by_either_name_and_several_are_listed() {
+    let site = Site::new();
+    site.registered("Grisu", "Grisu+the+Builder").await;
+    site.registered("faker", "Grisu").await;
+
+    assert_eq!(site.leads_to("/player/grisu%20the%20builder").await.unwrap(), "/player/Grisu");
+    assert_eq!(site.leads_to("/player?name=Grisu+the+Builder").await.unwrap(), "/player/Grisu");
+    // A username is its owner's, whoever wears it as a display name.
+    assert_eq!(site.leads_to("/player?name=GRISU").await.unwrap(), "/player/Grisu");
+    assert_eq!(site.get("/player/Grisu", None).await.0, StatusCode::OK);
+    assert_eq!(site.get("/player/nobody", None).await.0, StatusCode::NOT_FOUND);
+
+    site.registered("another", "Grisu+the+Builder").await;
+    let (status, body, _) = site.get("/player/Grisu%20the%20Builder", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("/player/Grisu") && body.contains("/player/another"), "{body}");
+}
+
+/// The whole way on the website, and who sees what on the page at each step.
+#[tokio::test]
+async fn a_players_page_shows_friends_what_they_play_and_nobody_their_console() {
+    let site = Site::new();
+    let anna = site.registered("anna", "Anna").await;
+    let bert = site.registered("bert", "Bert").await;
+    let (console, code) = site.console_code(0x1111_1111, "MiiName");
+    site.post("/settings/link", &format!("code={code}"), Some(&anna)).await;
+
+    // Anna plays alone, on her desktop.
+    let from = "198.51.100.10:50000".parse().unwrap();
+    let send = |msg: ClientMsg| {
+        let now = std::time::Instant::now();
+        site.rendezvous.lock().unwrap().handle(from, &msg.encode().unwrap(), now).remove(0).msg
+    };
+    let key = send(sealed::ask(&[7; 32]));
+    let login = sealed::answer(&[7; 32], &key, "anna", "pw", "alphax64", "a1.1.2").unwrap();
+    let ServerMsg::AuthOk { token, .. } = send(login) else { panic!("the login is good") };
+    send(ClientMsg::StillPlayingIn { token, world: WorldKind::Singleplayer, beside: vec![] });
+    let playing = "Singleplayer &middot; a1.1.2 &middot; Alphax64";
+    assert!(site.get("/me", Some(&anna)).await.1.contains(playing));
+
+    for stranger in [None, Some(bert.as_str())] {
+        let body = site.get("/player/anna", stranger).await.1;
+        assert!(body.contains("Hours played"), "{body}");
+        assert!(!body.contains("Singleplayer"), "{body}");
+    }
+
+    // Asked, which shows nothing yet; then accepted, which does.
+    site.post("/friends/add", "handle=anna", Some(&bert)).await;
+    assert!(!site.get("/player/anna", Some(&bert)).await.1.contains("Singleplayer"));
+    assert!(!site.get("/friends", Some(&bert)).await.1.contains("Singleplayer"));
+    assert!(site.get("/friends", Some(&anna)).await.1.contains("Accept"));
+    site.post("/friends/add", "handle=bert", Some(&anna)).await;
+    for page in ["/player/anna", "/friends"] {
+        assert!(site.get(page, Some(&bert)).await.1.contains(playing), "{page}");
+    }
+
+    for viewer in [None, Some(bert.as_str()), Some(anna.as_str())] {
+        let body = site.get("/player/anna", viewer).await.1;
+        for secret in [console.id(), &console.pretty(), "MiiName", "example.com"] {
+            assert!(!body.contains(secret), "{secret}: {body}");
+        }
+    }
+
+    site.post("/friends/remove", "handle=anna", Some(&bert)).await;
+    assert!(!site.get("/player/anna", Some(&bert)).await.1.contains("Singleplayer"));
+    assert_eq!(site.post("/friends/add", "handle=anna", None).await.0, StatusCode::SEE_OTHER);
+    let (_, body, _) = site.post("/friends/add", "handle=anna", Some(&anna)).await;
+    assert!(body.contains("that is you"), "{body}");
 }

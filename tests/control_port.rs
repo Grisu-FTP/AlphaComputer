@@ -59,7 +59,7 @@ async fn login(socket: &UdpSocket, password: &str) -> Vec<u8> {
     let secret: [u8; 32] = rand::random();
     socket.send(&sealed::ask(&secret).encode().unwrap()).await.unwrap();
     let key = answer(socket, Duration::from_secs(10)).await.expect("a key");
-    sealed::answer(&secret, &key, "grisu", password, "alphax64").unwrap().encode().unwrap()
+    sealed::answer(&secret, &key, "grisu", password, "alphax64", "a1.1.2").unwrap().encode().unwrap()
 }
 
 /// Checking a password takes this server's time on purpose. It must not take
@@ -83,6 +83,7 @@ fn a_flood_of_password_logins_does_not_hold_up_the_other_consoles() {
             identity: "wiiu:0123456789".into(),
             public_key: *ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key().as_bytes(),
             port: Some("alphau".into()),
+            version: Some("a1.1.2".into()),
         };
         let asked = Instant::now();
         other.send(&hello.encode().unwrap()).await.unwrap();

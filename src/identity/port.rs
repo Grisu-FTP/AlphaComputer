@@ -40,6 +40,8 @@ pub enum Port {
     AlphaSwitch,
     /// AlphaSwitch², on a Switch 2, which is the only console it runs on.
     AlphaSwitch2,
+    /// AlphaVita, on a PlayStation Vita or PlayStation TV.
+    AlphaVita,
     /// Anything not listed above, on any console.
     Other,
 }
@@ -47,12 +49,13 @@ pub enum Port {
 impl Port {
     /// In [`Platform::ALL`]'s order, so a table grouped by console then port
     /// reads the same every time.
-    pub const ALL: [Port; 6] = [
+    pub const ALL: [Port; 7] = [
         Port::ThreeDAlpha,
         Port::AlphaU,
         Port::Alphax64,
         Port::AlphaSwitch,
         Port::AlphaSwitch2,
+        Port::AlphaVita,
         Port::Other,
     ];
 
@@ -65,6 +68,7 @@ impl Port {
             Port::Alphax64 => "alphax64",
             Port::AlphaSwitch => "alphaswitch",
             Port::AlphaSwitch2 => "alphaswitch2",
+            Port::AlphaVita => "alphavita",
             Port::Other => "other",
         }
     }
@@ -81,6 +85,7 @@ impl Port {
             Port::Alphax64 => "Alphax64",
             Port::AlphaSwitch => "AlphaSwitch",
             Port::AlphaSwitch2 => "AlphaSwitch²",
+            Port::AlphaVita => "AlphaVita",
             Port::Other => "Other",
         }
     }
@@ -115,6 +120,7 @@ impl Port {
             Port::AlphaU => Some(Platform::Cafe),
             Port::Alphax64 => Some(Platform::Pc),
             Port::AlphaSwitch | Port::AlphaSwitch2 => Some(Platform::Nx),
+            Port::AlphaVita => Some(Platform::Vita),
             Port::Other => None,
         }
     }
@@ -201,6 +207,7 @@ mod tests {
             assert!(port.console().is_none_or(|c| c == platform), "{platform}");
         }
         assert_eq!(Port::for_login(Platform::Nx, None), Port::AlphaSwitch);
+        assert_eq!(Port::for_login(Platform::Vita, None), Port::AlphaVita);
     }
 
     /// The Switch 2 is named by its build, and nothing else is renamed: an

@@ -73,6 +73,7 @@ impl Harness {
             identity: identity.canonical(),
             public_key: *signing.verifying_key().as_bytes(),
             port: Some("3dalpha".into()),
+            version: Some("a1.1.2".into()),
         }
         .encode()
         .unwrap();

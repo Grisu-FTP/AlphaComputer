@@ -24,7 +24,9 @@ online without ever opening it. That is the whole job.
 | **World sharing** | One console uploads a compressed world and gets a code; others download it with the code, even mid-upload. Deleted when the owner goes offline. Blind, like the relay. |
 | **Identity** | One player across platforms, with cross-play collisions made structurally impossible. |
 | **Playtime** | Counted by the server from its own clock while a console says it is in a world. Per console, per platform, and per player. |
-| **Website** | Stats, and the account settings where several consoles become one player. |
+| **Friends** | Between accounts. Who is online, in which kind of world, on which port and version — for friends only. |
+| **Versions** | Consoles on different versions of the game are not introduced to each other. |
+| **Website** | Stats, player pages, friends, and the account settings where several consoles become one player. |
 
 ## The identity model in one screen
 
@@ -127,6 +129,7 @@ src/relay/      the blind forwarder and its budgets
 src/directory/  open sessions and join codes
 src/transfer/   world sharing: the TCP port, the store, the framing
 src/web/        link codes, pages, routes
+src/friends.rs  friends, requests, finding a player
 src/db.rs       SQLite, one file
 ```
 
@@ -150,6 +153,17 @@ While a console is in a world, its player's profile also says so under **"Playin
 now"**, with whoever is playing beside them in split screen. Those names are kept
 in memory for as long as they play; only the player who is logged in gets hours.
 
+## Friends
+
+A player's page is at `/player/<username>`, and their display name leads there
+too. From it you can ask them to be friends; **Friends** lists yours, who is
+playing what, and the requests waiting. Only friends see that you are online.
+
+A **singleplayer** world can report that it is being played as well. That is
+optional, counts the hours, and says nothing about the world.
+
+The server's half of this is done and tested. No console sends it yet.
+
 ## Documentation
 
 - [docs/identity.md](docs/identity.md) — why the friend code cannot be verified,
@@ -163,7 +177,7 @@ in memory for as long as they play; only the player who is logged in gets hours.
 
 ## State
 
-**184 tests pass. Nothing has run against a real console.** Every claim here about
+**310 tests pass. Nothing has run against a real console.** Every claim here about
 the 3DS and the Wii U is read off devkitPro headers on the development machine
 (libctru and wut) and cited where it is made. The client half is 3DAlpha's, and
 has run against this server from that repository's host harness -- sessions, the

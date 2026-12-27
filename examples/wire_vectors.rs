@@ -15,8 +15,8 @@
 use std::net::SocketAddr;
 
 use alphacomputer::wire::msg::{
-    AccountSave, Beside, Candidate, CandidateKind, ClientMsg, SaveProfile, ServerMsg, SessionInfo,
-    COOKIE_LEN, SAVE_ID_LEN, TOKEN_LEN,
+    AccountSave, Activity, Beside, Candidate, CandidateKind, ClientMsg, FriendInfo, SaveProfile,
+    ServerMsg, SessionInfo, Standing, WorldKind, COOKIE_LEN, SAVE_ID_LEN, TOKEN_LEN,
 };
 use alphacomputer::transfer::frame::{self, kind, Request, MAGIC, TRANSFER_PROTOCOL};
 use alphacomputer::identity::sealed;
@@ -80,6 +80,7 @@ fn main() {
         "Grisu",
         "correct horse battery staple",
         "alphax64",
+        "a1.1.2",
     )
     .unwrap();
 
@@ -91,6 +92,7 @@ fn main() {
                 identity: "3ds:000123456789".into(),
                 public_key: [0x2a; 32],
                 port: Some("3dalpha".into()),
+                version: Some("a1.1.2".into()),
             },
         ),
         (
@@ -106,8 +108,8 @@ fn main() {
             "kAcAskLoginKey",
             sealed::ask(&client_secret),
         ),
-        // The answer to kAcLoginKey for "Grisu", "correct horse battery staple"
-        // and "alphax64".
+        // The answer to kAcLoginKey for "Grisu", "correct horse battery staple",
+        // "alphax64" and "a1.1.2".
         ("kAcSealedLogin", sealed_login),
         ("kAcKeepalive", ClientMsg::Keepalive { token }),
         ("kAcStillPlaying", ClientMsg::StillPlaying { token }),
@@ -121,6 +123,20 @@ fn main() {
                 ],
             },
         ),
+        (
+            "kAcStillPlayingIn",
+            ClientMsg::StillPlayingIn { token, world: WorldKind::Singleplayer, beside: vec![] },
+        ),
+        (
+            "kAcStillPlayingInWith",
+            ClientMsg::StillPlayingIn {
+                token,
+                world: WorldKind::Multiplayer,
+                beside: vec![Beside { name: "Guest 1".into(), guest: true }],
+            },
+        ),
+        ("kAcGoodbye", ClientMsg::Goodbye { token }),
+        ("kAcSetStatusHidden", ClientMsg::SetStatus { token, shown: false }),
         (
             "kAcHostSession",
             ClientMsg::HostSession {
@@ -158,6 +174,9 @@ fn main() {
         ),
         ("kAcRequestLinkCode", ClientMsg::RequestLinkCode { token }),
         ("kAcUnlink", ClientMsg::Unlink { token }),
+        ("kAcAskFriends", ClientMsg::AskFriends { token, known: 0x0102_0304, from: 12 }),
+        ("kAcAddFriend", ClientMsg::AddFriend { token, name: "Grisu the Builder".into() }),
+        ("kAcRemoveFriend", ClientMsg::RemoveFriend { token, handle: "Grisu".into() }),
     ];
 
     // The same handshake from a Wii U, in both the shapes that namespace takes
@@ -192,6 +211,7 @@ fn main() {
             identity: (*identity).into(),
             public_key: [0x2a; 32],
             port: Some((*port).into()),
+            version: Some("a1.1.2".into()),
         };
         bytes(name, &hello.encode().unwrap());
     }
@@ -337,7 +357,51 @@ fn main() {
             },
         ),
         ("kAcLinkCode", ServerMsg::LinkCode { code: "K7P2M4QX".into(), expires_in_s: 600 }),
+        ("kAcStatusSetHidden", ServerMsg::StatusSet { shown: false }),
         ("kAcUnlinked", ServerMsg::Unlinked { display_name: "Steve#A1B2".into() }),
+        (
+            "kAcFriends",
+            ServerMsg::Friends {
+                state: 0x0102_0304,
+                total: 5,
+                from: 2,
+                friends: vec![
+                    FriendInfo {
+                        handle: "Anna".into(),
+                        name: "Anna".into(),
+                        standing: Standing::Friends,
+                        activity: Activity::Singleplayer,
+                        port: "alphaswitch2".into(),
+                        version: "a1.1.2".into(),
+                    },
+                    FriendInfo {
+                        handle: "Grisu".into(),
+                        name: "Grisu the Builder".into(),
+                        standing: Standing::Friends,
+                        activity: Activity::Offline,
+                        port: String::new(),
+                        version: String::new(),
+                    },
+                    FriendInfo {
+                        handle: "Steve".into(),
+                        name: "Steve".into(),
+                        standing: Standing::TheyAsked,
+                        activity: Activity::Offline,
+                        port: String::new(),
+                        version: String::new(),
+                    },
+                ],
+            },
+        ),
+        ("kAcFriendsSame", ServerMsg::FriendsSame { state: 0x0102_0304 }),
+        (
+            "kAcFriendStanding",
+            ServerMsg::FriendStanding {
+                handle: "Grisu".into(),
+                name: "Grisu the Builder".into(),
+                standing: Standing::YouAsked,
+            },
+        ),
         ("kAcError", ServerMsg::Error { reason: "no such session".into() }),
     ];
 

@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use super::codec::{Reader, WireError, Writer};
-use super::{MAX_DATAGRAM, OLDEST_PROTOCOL, PORT_SINCE, PROTOCOL, SEALED_SINCE};
+use super::{MAX_DATAGRAM, OLDEST_PROTOCOL, PORT_SINCE, PROTOCOL, SEALED_SINCE, VERSION_SINCE};
 
 pub const MAX_NAME: usize = 32;
 pub const MAX_ID: usize = 64;
@@ -35,6 +35,10 @@ const ASK_PADDING: usize = 46;
 /// The players one console may name beside its first. A console seats three at
 /// most today; the rest is room for a port that seats more.
 pub const MAX_BESIDE: usize = 8;
+/// A version of the game, as `a1.1.2_01`.
+pub const MAX_VERSION: usize = 16;
+/// Above `friends`' three limits together, and what a `u8` counts.
+pub const MAX_FRIEND_ROWS: usize = u8::MAX as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -58,6 +62,10 @@ pub enum MsgId {
     StillPlaying = 0x12,
     PlaytimeAck = 0x13,
     StillPlayingWith = 0x14,
+    StillPlayingIn = 0x15,
+    Goodbye = 0x16,
+    SetStatus = 0x17,
+    StatusSet = 0x18,
     HostSession = 0x20,
     SessionOpened = 0x21,
     CloseSession = 0x22,
@@ -76,6 +84,12 @@ pub enum MsgId {
     /// `PunchNow`**, so the id alone decides the layout and an older host is
     /// still sent the message it can read.
     PunchNowGuest = 0x2E,
+    AskFriends = 0x30,
+    Friends = 0x31,
+    FriendsSame = 0x32,
+    AddFriend = 0x33,
+    RemoveFriend = 0x34,
+    FriendStanding = 0x35,
     Error = 0xFF,
 }
 
@@ -96,6 +110,10 @@ impl MsgId {
             0x12 => StillPlaying,
             0x13 => PlaytimeAck,
             0x14 => StillPlayingWith,
+            0x15 => StillPlayingIn,
+            0x16 => Goodbye,
+            0x17 => SetStatus,
+            0x18 => StatusSet,
             0x20 => HostSession,
             0x21 => SessionOpened,
             0x22 => CloseSession,
@@ -110,6 +128,12 @@ impl MsgId {
             0x2C => Unlink,
             0x2D => Unlinked,
             0x2E => PunchNowGuest,
+            0x30 => AskFriends,
+            0x31 => Friends,
+            0x32 => FriendsSame,
+            0x33 => AddFriend,
+            0x34 => RemoveFriend,
+            0x35 => FriendStanding,
             0xFF => Error,
             other => return Err(WireError::UnknownMessage(other)),
         })
@@ -252,6 +276,148 @@ fn read_beside(r: &mut Reader) -> Result<Vec<Beside>, WireError> {
     r.list(MAX_BESIDE, |r| Ok(Beside { name: r.string(MAX_NAME)?, guest: r.bool()? }))
 }
 
+/// The kind of world somebody is in. **Not which**: neither its name nor
+/// anything about it is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WorldKind {
+    Singleplayer = 1,
+    Multiplayer = 2,
+}
+
+impl WorldKind {
+    fn from_u8(v: u8) -> Result<Self, WireError> {
+        match v {
+            1 => Ok(WorldKind::Singleplayer),
+            2 => Ok(WorldKind::Multiplayer),
+            other => Err(WireError::BadEnum(other)),
+        }
+    }
+}
+
+/// What somebody is doing, for their friends. **In order of what is worth
+/// saying**: a player with two consoles on is shown the greater of the two.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Activity {
+    #[default]
+    Offline = 0,
+    /// Logged in, and in no world.
+    Online = 1,
+    Singleplayer = 2,
+    Multiplayer = 3,
+}
+
+impl Activity {
+    fn from_u8(v: u8) -> Result<Self, WireError> {
+        match v {
+            0 => Ok(Activity::Offline),
+            1 => Ok(Activity::Online),
+            2 => Ok(Activity::Singleplayer),
+            3 => Ok(Activity::Multiplayer),
+            other => Err(WireError::BadEnum(other)),
+        }
+    }
+}
+
+/// How another player stands to the one who is asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Standing {
+    None = 0,
+    Friends = 1,
+    /// They asked, and the answer is `AddFriend` or `RemoveFriend`.
+    TheyAsked = 2,
+    YouAsked = 3,
+}
+
+impl Standing {
+    fn from_u8(v: u8) -> Result<Self, WireError> {
+        match v {
+            0 => Ok(Standing::None),
+            1 => Ok(Standing::Friends),
+            2 => Ok(Standing::TheyAsked),
+            3 => Ok(Standing::YouAsked),
+            other => Err(WireError::BadEnum(other)),
+        }
+    }
+}
+
+/// One row of a friend list. A request, either way, is a row too, always
+/// [`Activity::Offline`]: only friends see what somebody is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendInfo {
+    /// The username, which is what `AddFriend` and `RemoveFriend` take. **Never
+    /// an identity**: a friend code is enough to take somebody's.
+    pub handle: String,
+    pub name: String,
+    pub standing: Standing,
+    pub activity: Activity,
+    /// `identity::port`'s tag. Empty while offline, as is the version.
+    pub port: String,
+    /// `a1.1.2`, or empty for a console that did not say.
+    pub version: String,
+}
+
+fn write_friend(w: &mut Writer, f: &FriendInfo) {
+    w.string(&f.handle, MAX_NAME)
+        .string(&f.name, MAX_NAME)
+        .u8(f.standing as u8)
+        .u8(f.activity as u8)
+        .string(&f.port, MAX_NAME)
+        .string(&f.version, MAX_VERSION);
+}
+
+fn read_friend(r: &mut Reader) -> Result<FriendInfo, WireError> {
+    Ok(FriendInfo {
+        handle: r.string(MAX_NAME)?,
+        name: r.string(MAX_NAME)?,
+        standing: Standing::from_u8(r.u8()?)?,
+        activity: Activity::from_u8(r.u8()?)?,
+        port: r.string(MAX_NAME)?,
+        version: r.string(MAX_VERSION)?,
+    })
+}
+
+/// A number for a whole friend list as it is sent, so that a console holding
+/// the same one can be told so in a few bytes. **Never 0**, which is what a
+/// console that holds none asks with.
+pub fn friends_state(friends: &[FriendInfo]) -> Result<u32, WireError> {
+    use sha1::{Digest, Sha1};
+    let mut hash = Sha1::new();
+    for f in friends {
+        let mut row = Writer::new();
+        write_friend(&mut row, f);
+        hash.update(row.finish()?);
+    }
+    let hash = hash.finalize();
+    Ok(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]).max(1))
+}
+
+/// A counted list of **as many as fit** in what is left of the datagram, and no
+/// more than `max`. A list that does not encode is a list nobody gets.
+fn write_fitting<T>(
+    w: &mut Writer,
+    items: &[T],
+    max: usize,
+    write: impl Fn(&mut Writer, &T),
+) -> Result<(), WireError> {
+    let mut rows = Writer::new();
+    let mut shown = 0u8;
+    for item in items.iter().take(max) {
+        let mut row = Writer::new();
+        write(&mut row, item);
+        let row = row.finish()?;
+        if w.len() + 1 + rows.len() + row.len() > MAX_DATAGRAM {
+            break;
+        }
+        rows.bytes(&row);
+        shown += 1;
+    }
+    w.u8(shown).bytes(&rows.finish()?);
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMsg {
     Hello {
@@ -261,6 +427,9 @@ pub enum ClientMsg {
         /// Which build is logging in (`identity::port`). Present from
         /// [`PORT_SINCE`]; `None` is an older console, which named none.
         port: Option<String>,
+        /// Which version of the game it plays (`identity::version`). Present
+        /// from [`VERSION_SINCE`].
+        version: Option<String>,
     },
     Auth {
         signature: [u8; 64],
@@ -280,6 +449,9 @@ pub enum ClientMsg {
         protocol: u16,
         client: [u8; 32],
         cookie: [u8; COOKIE_LEN],
+        /// As in `Hello`. Beside the encrypted part rather than in it, because
+        /// it is no secret; it cannot be changed on the way either.
+        version: String,
         sealed: [u8; SEALED_LEN],
     },
     Keepalive {
@@ -305,6 +477,30 @@ pub enum ClientMsg {
     StillPlayingWith {
         token: [u8; TOKEN_LEN],
         beside: Vec<Beside>,
+    },
+    /// **Either of the two above from a console that says what kind of world it
+    /// is in**, a singleplayer one above all. Worth the same seconds, answered
+    /// the same way. Protocol 10.
+    ///
+    /// A singleplayer world needs no server, so this is always the player's
+    /// choice and never something a port waits for.
+    StillPlayingIn {
+        token: [u8; TOKEN_LEN],
+        world: WorldKind,
+        beside: Vec<Beside>,
+    },
+    /// **The console is going**, so that nobody has to wait for its silence to
+    /// say so. The one message with no answer: whoever sent it has closed its
+    /// socket, and one that is lost is what `PEER_TIMEOUT` is for. Protocol 11.
+    Goodbye {
+        token: [u8; TOKEN_LEN],
+    },
+    /// Whether the player's friends see them on this console. **Every login
+    /// starts shown**, so a console that hides says so each time. Answered with
+    /// `StatusSet`, because one that is lost has to be sent again. Protocol 11.
+    SetStatus {
+        token: [u8; TOKEN_LEN],
+        shown: bool,
     },
     HostSession {
         token: [u8; TOKEN_LEN],
@@ -346,6 +542,27 @@ pub enum ClientMsg {
     Unlink {
         token: [u8; TOKEN_LEN],
     },
+    /// The friend list, or that it is still the one this console holds. **One
+    /// question for all of it** -- who, whether they are on, and what they play
+    /// -- so that a console asks one small thing now and then.
+    AskFriends {
+        token: [u8; TOKEN_LEN],
+        /// The `state` of the list it holds; 0 for none.
+        known: u32,
+        /// The first row wanted. A long list takes several datagrams.
+        from: u8,
+    },
+    /// Asks somebody to be friends, or accepts when they already have.
+    AddFriend {
+        token: [u8; TOKEN_LEN],
+        /// A username, or a display name only one player has.
+        name: String,
+    },
+    /// Ends a friendship, declines a request, or takes one back.
+    RemoveFriend {
+        token: [u8; TOKEN_LEN],
+        handle: String,
+    },
 }
 
 /// The first field of both `Hello`s, checked before anything after it is read.
@@ -378,6 +595,21 @@ fn read_port(r: &mut Reader, protocol: u16) -> Result<Option<String>, WireError>
     }
 }
 
+/// The same rule for the version, which came later.
+fn read_version(r: &mut Reader, protocol: u16) -> Result<Option<String>, WireError> {
+    if protocol >= VERSION_SINCE {
+        Ok(Some(r.string(MAX_VERSION)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_version(w: &mut Writer, protocol: u16, version: Option<&str>) {
+    if protocol >= VERSION_SINCE {
+        w.string(version.unwrap_or(""), MAX_VERSION);
+    }
+}
+
 /// The encoder's half of [`read_port`]. A missing port at a protocol that
 /// carries one is sent empty, which the server files as `other`.
 fn write_port(w: &mut Writer, protocol: u16, port: Option<&str>) {
@@ -389,10 +621,11 @@ fn write_port(w: &mut Writer, protocol: u16, port: Option<&str>) {
 impl ClientMsg {
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
         let mut w = match self {
-            ClientMsg::Hello { protocol, identity, public_key, port } => {
+            ClientMsg::Hello { protocol, identity, public_key, port, version } => {
                 let mut w = Writer::open(MsgId::Hello as u8);
                 w.u16(*protocol).string(identity, MAX_ID).bytes(public_key);
                 write_port(&mut w, *protocol, port.as_deref());
+                write_version(&mut w, *protocol, version.as_deref());
                 w
             }
             ClientMsg::Auth { signature, platform_name } => {
@@ -405,9 +638,13 @@ impl ClientMsg {
                 w.u16(*protocol).bytes(client).bytes(&[0; ASK_PADDING]);
                 w
             }
-            ClientMsg::SealedLogin { protocol, client, cookie, sealed } => {
+            ClientMsg::SealedLogin { protocol, client, cookie, version, sealed } => {
                 let mut w = Writer::open(MsgId::SealedLogin as u8);
-                w.u16(*protocol).bytes(client).bytes(cookie).bytes(sealed);
+                w.u16(*protocol)
+                    .bytes(client)
+                    .bytes(cookie)
+                    .string(version, MAX_VERSION)
+                    .bytes(sealed);
                 w
             }
             ClientMsg::Keepalive { token } => {
@@ -424,6 +661,22 @@ impl ClientMsg {
                 let mut w = Writer::open(MsgId::StillPlayingWith as u8);
                 w.bytes(token);
                 write_beside(&mut w, beside);
+                w
+            }
+            ClientMsg::StillPlayingIn { token, world, beside } => {
+                let mut w = Writer::open(MsgId::StillPlayingIn as u8);
+                w.bytes(token).u8(*world as u8);
+                write_beside(&mut w, beside);
+                w
+            }
+            ClientMsg::Goodbye { token } => {
+                let mut w = Writer::open(MsgId::Goodbye as u8);
+                w.bytes(token);
+                w
+            }
+            ClientMsg::SetStatus { token, shown } => {
+                let mut w = Writer::open(MsgId::SetStatus as u8);
+                w.bytes(token).bool(*shown);
                 w
             }
             ClientMsg::HostSession { token, world_name, game, max_players, locked, local_addr } => {
@@ -469,6 +722,21 @@ impl ClientMsg {
                 w.bytes(token);
                 w
             }
+            ClientMsg::AskFriends { token, known, from } => {
+                let mut w = Writer::open(MsgId::AskFriends as u8);
+                w.bytes(token).u32(*known).u8(*from);
+                w
+            }
+            ClientMsg::AddFriend { token, name } => {
+                let mut w = Writer::open(MsgId::AddFriend as u8);
+                w.bytes(token).string(name, MAX_NAME);
+                w
+            }
+            ClientMsg::RemoveFriend { token, handle } => {
+                let mut w = Writer::open(MsgId::RemoveFriend as u8);
+                w.bytes(token).string(handle, MAX_NAME);
+                w
+            }
         };
         std::mem::take(&mut w).finish()
     }
@@ -486,6 +754,7 @@ impl ClientMsg {
                     identity: r.string(MAX_ID)?,
                     public_key: r.array::<32>()?,
                     port: read_port(&mut r, protocol)?,
+                    version: read_version(&mut r, protocol)?,
                 }
             }
             MsgId::Auth => ClientMsg::Auth {
@@ -502,6 +771,7 @@ impl ClientMsg {
                 protocol: read_sealed_protocol(&mut r)?,
                 client: r.array()?,
                 cookie: r.array()?,
+                version: r.string(MAX_VERSION)?,
                 sealed: r.array()?,
             },
             MsgId::Keepalive => ClientMsg::Keepalive { token: r.array()? },
@@ -510,6 +780,13 @@ impl ClientMsg {
                 token: r.array()?,
                 beside: read_beside(&mut r)?,
             },
+            MsgId::StillPlayingIn => ClientMsg::StillPlayingIn {
+                token: r.array()?,
+                world: WorldKind::from_u8(r.u8()?)?,
+                beside: read_beside(&mut r)?,
+            },
+            MsgId::Goodbye => ClientMsg::Goodbye { token: r.array()? },
+            MsgId::SetStatus => ClientMsg::SetStatus { token: r.array()?, shown: r.bool()? },
             MsgId::HostSession => ClientMsg::HostSession {
                 token: r.array()?,
                 world_name: r.string(MAX_NAME)?,
@@ -536,6 +813,17 @@ impl ClientMsg {
             },
             MsgId::RequestLinkCode => ClientMsg::RequestLinkCode { token: r.array()? },
             MsgId::Unlink => ClientMsg::Unlink { token: r.array()? },
+            MsgId::AskFriends => ClientMsg::AskFriends {
+                token: r.array()?,
+                known: r.u32()?,
+                from: r.u8()?,
+            },
+            MsgId::AddFriend => {
+                ClientMsg::AddFriend { token: r.array()?, name: r.string(MAX_NAME)? }
+            }
+            MsgId::RemoveFriend => {
+                ClientMsg::RemoveFriend { token: r.array()?, handle: r.string(MAX_NAME)? }
+            }
             other => return Err(WireError::UnknownMessage(other as u8)),
         };
         r.finish()?;
@@ -594,6 +882,10 @@ pub enum ServerMsg {
         credited_s: u16,
         total_s: u32,
     },
+    /// The answer to `SetStatus`: what friends see from now on.
+    StatusSet {
+        shown: bool,
+    },
     SessionOpened {
         session_id: u64,
         join_code: String,
@@ -630,6 +922,26 @@ pub enum ServerMsg {
     /// rule and not the console's.
     Unlinked {
         display_name: String,
+    },
+    /// Rows of the friend list, by username, from the one that was asked for.
+    Friends {
+        /// The whole list's, not this part's ([`friends_state`]). Parts that
+        /// carry different ones are of different lists, and do not go together.
+        state: u32,
+        /// How many rows there are in all.
+        total: u8,
+        from: u8,
+        friends: Vec<FriendInfo>,
+    },
+    /// The console holds the list as it is.
+    FriendsSame {
+        state: u32,
+    },
+    /// The answer to `AddFriend` and `RemoveFriend`: how the two stand now.
+    FriendStanding {
+        handle: String,
+        name: String,
+        standing: Standing,
     },
     Error {
         reason: String,
@@ -681,6 +993,11 @@ impl ServerMsg {
                 w.u16(*credited_s).u32(*total_s);
                 w
             }
+            ServerMsg::StatusSet { shown } => {
+                let mut w = Writer::open(MsgId::StatusSet as u8);
+                w.bool(*shown);
+                w
+            }
             ServerMsg::SessionOpened { session_id, join_code } => {
                 let mut w = Writer::open(MsgId::SessionOpened as u8);
                 w.u64(*session_id).string(join_code, JOIN_CODE_LEN);
@@ -688,22 +1005,7 @@ impl ServerMsg {
             }
             ServerMsg::SessionList { sessions } => {
                 let mut w = Writer::open(MsgId::SessionList as u8);
-                // **As many as fit.** Sixteen sessions with long names are more
-                // than a datagram, and a list that does not encode is a list
-                // nobody gets.
-                let mut rows = Writer::new();
-                let mut shown = 0u8;
-                for s in sessions.iter().take(MAX_SESSIONS) {
-                    let mut row = Writer::new();
-                    write_session(&mut row, s);
-                    let row = row.finish()?;
-                    if w.len() + 1 + rows.len() + row.len() > MAX_DATAGRAM {
-                        break;
-                    }
-                    rows.bytes(&row);
-                    shown += 1;
-                }
-                w.u8(shown).bytes(&rows.finish()?);
+                write_fitting(&mut w, sessions, MAX_SESSIONS, write_session)?;
                 w
             }
             ServerMsg::PunchNow {
@@ -743,6 +1045,22 @@ impl ServerMsg {
                 w.string(display_name, MAX_NAME);
                 w
             }
+            ServerMsg::Friends { state, total, from, friends } => {
+                let mut w = Writer::open(MsgId::Friends as u8);
+                w.u32(*state).u8(*total).u8(*from);
+                write_fitting(&mut w, friends, MAX_FRIEND_ROWS, write_friend)?;
+                w
+            }
+            ServerMsg::FriendsSame { state } => {
+                let mut w = Writer::open(MsgId::FriendsSame as u8);
+                w.u32(*state);
+                w
+            }
+            ServerMsg::FriendStanding { handle, name, standing } => {
+                let mut w = Writer::open(MsgId::FriendStanding as u8);
+                w.string(handle, MAX_NAME).string(name, MAX_NAME).u8(*standing as u8);
+                w
+            }
             ServerMsg::Error { reason } => {
                 let mut w = Writer::open(MsgId::Error as u8);
                 w.string(reason, MAX_REASON);
@@ -779,6 +1097,7 @@ impl ServerMsg {
                 credited_s: r.u16()?,
                 total_s: r.u32()?,
             },
+            MsgId::StatusSet => ServerMsg::StatusSet { shown: r.bool()? },
             MsgId::SessionOpened => ServerMsg::SessionOpened {
                 session_id: r.u64()?,
                 join_code: r.string(JOIN_CODE_LEN)?,
@@ -818,6 +1137,18 @@ impl ServerMsg {
                 expires_in_s: r.u16()?,
             },
             MsgId::Unlinked => ServerMsg::Unlinked { display_name: r.string(MAX_NAME)? },
+            MsgId::Friends => ServerMsg::Friends {
+                state: r.u32()?,
+                total: r.u8()?,
+                from: r.u8()?,
+                friends: r.list(MAX_FRIEND_ROWS, read_friend)?,
+            },
+            MsgId::FriendsSame => ServerMsg::FriendsSame { state: r.u32()? },
+            MsgId::FriendStanding => ServerMsg::FriendStanding {
+                handle: r.string(MAX_NAME)?,
+                name: r.string(MAX_NAME)?,
+                standing: Standing::from_u8(r.u8()?)?,
+            },
             MsgId::Error => ServerMsg::Error { reason: r.string(MAX_REASON)? },
             other => return Err(WireError::UnknownMessage(other as u8)),
         };
@@ -843,12 +1174,14 @@ mod tests {
                 identity: "3ds:000123456789".into(),
                 public_key: [7; 32],
                 port: Some("3dalpha".into()),
+                version: Some("a1.1.2".into()),
             },
             ClientMsg::Hello {
                 protocol: OLDEST_PROTOCOL,
                 identity: "switch:u-3f9a1c0e8b7d4a2f6c5e0d1b7a8f2e40".into(),
                 public_key: [7; 32],
                 port: None,
+                version: None,
             },
             ClientMsg::Auth { signature: [9; 64], platform_name: Some("Grisu".into()) },
             ClientMsg::Auth { signature: [0; 64], platform_name: None },
@@ -857,12 +1190,29 @@ mod tests {
                 protocol: PROTOCOL,
                 client: [7; 32],
                 cookie: [6; COOKIE_LEN],
+                version: "a1.1.2".into(),
                 sealed: [5; SEALED_LEN],
             },
             ClientMsg::Keepalive { token: [1; TOKEN_LEN] },
             ClientMsg::StillPlaying { token: [1; TOKEN_LEN] },
             ClientMsg::StillPlayingWith { token: [1; TOKEN_LEN], beside: two_beside() },
             ClientMsg::StillPlayingWith { token: [1; TOKEN_LEN], beside: vec![] },
+            ClientMsg::StillPlayingIn {
+                token: [1; TOKEN_LEN],
+                world: WorldKind::Singleplayer,
+                beside: two_beside(),
+            },
+            ClientMsg::StillPlayingIn {
+                token: [1; TOKEN_LEN],
+                world: WorldKind::Multiplayer,
+                beside: vec![],
+            },
+            ClientMsg::Goodbye { token: [1; TOKEN_LEN] },
+            ClientMsg::SetStatus { token: [1; TOKEN_LEN], shown: false },
+            ClientMsg::SetStatus { token: [1; TOKEN_LEN], shown: true },
+            ClientMsg::AskFriends { token: [1; TOKEN_LEN], known: 0xDEAD_BEEF, from: 12 },
+            ClientMsg::AddFriend { token: [1; TOKEN_LEN], name: "Grisu the Builder".into() },
+            ClientMsg::RemoveFriend { token: [1; TOKEN_LEN], handle: "Grisu".into() },
             ClientMsg::HostSession {
                 token: [2; TOKEN_LEN],
                 world_name: "New World".into(),
@@ -961,6 +1311,14 @@ mod tests {
             },
             ServerMsg::LinkCode { code: "K7P2M4QX".into(), expires_in_s: 600 },
             ServerMsg::Unlinked { display_name: "Steve#A1B2".into() },
+            ServerMsg::Friends { state: 7, total: 3, from: 1, friends: friend_rows(2) },
+            ServerMsg::Friends { state: 1, total: 0, from: 0, friends: vec![] },
+            ServerMsg::FriendsSame { state: 7 },
+            ServerMsg::FriendStanding {
+                handle: "Steve".into(),
+                name: "Steve".into(),
+                standing: Standing::YouAsked,
+            },
             ServerMsg::Error { reason: "no such session".into() },
         ];
         for case in cases {
@@ -1009,8 +1367,29 @@ mod tests {
                 identity: "wiiu:0123456789".into(),
                 public_key: [1; 32],
                 port: None,
+                version: None,
             })
         );
+    }
+
+    /// Likewise protocol 8, which is what 3DAlpha sends: a port and no version.
+    #[test]
+    fn a_protocol_8_console_still_logs_in_and_names_no_version() {
+        let hello = |protocol: u16, version: Option<&str>| {
+            let mut w = Writer::open(MsgId::Hello as u8);
+            w.u16(protocol).string("3ds:000123456789", MAX_ID).bytes(&[1u8; 32]);
+            w.string("3dalpha", MAX_NAME);
+            if let Some(version) = version {
+                w.string(version, MAX_VERSION);
+            }
+            ClientMsg::decode(&w.finish().unwrap())
+        };
+        let Ok(ClientMsg::Hello { port, version, .. }) = hello(8, None) else { panic!() };
+        assert_eq!((port.as_deref(), version), (Some("3dalpha"), None));
+        assert_eq!(hello(8, Some("a1.1.2")), Err(WireError::Trailing));
+        assert_eq!(hello(10, None), Err(WireError::Truncated));
+        let Ok(ClientMsg::Hello { version, .. }) = hello(10, Some("a1.1.2")) else { panic!() };
+        assert_eq!(version.as_deref(), Some("a1.1.2"));
     }
 
     /// The protocol says whether a port is there, not the length: a
@@ -1055,6 +1434,67 @@ mod tests {
             ClientMsg::decode(&w.finish().unwrap()),
             Err(WireError::UnknownMessage(0x06))
         );
+    }
+
+    fn friend_rows(n: usize) -> Vec<FriendInfo> {
+        (0..n)
+            .map(|n| FriendInfo {
+                handle: format!("a_long_username_{n:03}"),
+                name: "A display name of 24 cha".into(),
+                standing: Standing::Friends,
+                activity: Activity::Singleplayer,
+                port: "alphaswitch2".into(),
+                version: "a1.1.2".into(),
+            })
+            .collect()
+    }
+
+    /// A full list is several datagrams, and a console that asks for each from
+    /// where the last one ended gets all of it.
+    #[test]
+    fn a_long_friend_list_arrives_whole_in_parts() {
+        let all = friend_rows(250);
+        let state = friends_state(&all).unwrap();
+        let mut got = Vec::new();
+        while got.len() < all.len() {
+            let part = ServerMsg::Friends {
+                state,
+                total: 250,
+                from: got.len() as u8,
+                friends: all[got.len()..].to_vec(),
+            };
+            let ServerMsg::Friends { friends, .. } =
+                ServerMsg::decode(&part.encode().unwrap()).unwrap()
+            else {
+                panic!("wrong variant");
+            };
+            assert!(!friends.is_empty());
+            got.extend(friends);
+        }
+        assert_eq!(got, all);
+    }
+
+    #[test]
+    fn every_truncation_and_corruption_of_a_friend_list_is_handled() {
+        let full = ServerMsg::Friends { state: 7, total: 2, from: 0, friends: friend_rows(2) }
+            .encode()
+            .unwrap();
+        for n in 0..full.len() {
+            assert!(ServerMsg::decode(&full[..n]).is_err(), "{n} bytes");
+        }
+        for i in 0..full.len() {
+            let mut bad = full.clone();
+            bad[i] ^= 0xFF;
+            let _ = ServerMsg::decode(&bad);
+            let _ = ClientMsg::decode(&bad);
+        }
+    }
+
+    #[test]
+    fn a_kind_of_world_nobody_knows_is_refused() {
+        let mut w = Writer::open(MsgId::StillPlayingIn as u8);
+        w.bytes(&[1; TOKEN_LEN]).u8(9).u8(0);
+        assert_eq!(ClientMsg::decode(&w.finish().unwrap()), Err(WireError::BadEnum(9)));
     }
 
     fn two_beside() -> Vec<Beside> {

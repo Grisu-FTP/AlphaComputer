@@ -75,6 +75,7 @@ impl Console {
             identity: self.id.canonical(),
             public_key: *self.key.verifying_key().as_bytes(),
             port: Some("3dalpha".into()),
+            version: Some("a1.1.2".into()),
         }
         .encode()
         .unwrap()
@@ -165,7 +166,7 @@ fn password_login(
     let secret: [u8; 32] = rand::random();
     let ask = sealed::ask(&secret).encode().unwrap();
     let key = s.handle(from, &ask, now).remove(0).msg;
-    let login = sealed::answer(&secret, &key, handle, password, "alphax64").expect("a login key");
+    let login = sealed::answer(&secret, &key, handle, password, "alphax64", "a1.1.2").expect("a login key");
     s.handle(from, &login.encode().unwrap(), now).remove(0).msg
 }
 
@@ -266,7 +267,7 @@ fn nobody_who_has_not_logged_in_is_sent_more_than_they_sent() {
         passing: sealed::public_of(&[2; 32]),
         cookie: [3; 16],
     };
-    let login = sealed::answer(&[7; 32], &unasked, "victim", PASSWORD, "alphax64").unwrap();
+    let login = sealed::answer(&[7; 32], &unasked, "victim", PASSWORD, "alphax64", "a1.1.2").unwrap();
     asked.push(login.encode().unwrap());
     for identity in ["", "pc:abc", "3ds:1", "other:u-zz", "wiiu:0123456789"] {
         let hello = ClientMsg::Hello {
@@ -274,6 +275,7 @@ fn nobody_who_has_not_logged_in_is_sent_more_than_they_sent() {
             identity: identity.into(),
             public_key: [2; 32],
             port: None,
+            version: Some("a1.1.2".into()),
         };
         asked.push(hello.encode().unwrap());
     }
@@ -589,6 +591,19 @@ impl Site {
         self.db.link_identity(&c.id, account).unwrap();
         c.id
     }
+}
+
+/// Each question about friends reads a whole list with the control plane locked.
+#[test]
+fn one_console_cannot_ask_for_its_friends_without_end() {
+    let (mut s, db) = server();
+    let now = Instant::now();
+    let c = Console::online(1, "198.51.100.1:5000", &mut s, now);
+    db.link_identity(&c.id, register(&db, "asker")).unwrap();
+    let ask = || ClientMsg::AskFriends { token: c.token, known: 0, from: 0 };
+    let answered = (0..1000).filter(|_| !c.say(&mut s, ask(), now).is_empty()).count();
+    assert!((1..100).contains(&answered), "{answered}");
+    assert!(!c.say(&mut s, ask(), now + Duration::from_secs(10)).is_empty(), "and then it may");
 }
 
 /// A console that was sold is unlinked first, and its browser with it. Nor may

@@ -34,7 +34,8 @@ use sha2::{Digest, Sha512};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::wire::msg::{
-    ClientMsg, ServerMsg, COOKIE_LEN, MAX_NAME, MAX_PASSWORD, SEALED_LEN, SEALED_OVERHEAD,
+    ClientMsg, ServerMsg, COOKIE_LEN, MAX_NAME, MAX_PASSWORD, MAX_VERSION, SEALED_LEN,
+    SEALED_OVERHEAD,
 };
 use crate::wire::{Reader, Writer, PROTOCOL};
 
@@ -163,6 +164,7 @@ impl LoginKeys {
         protocol: u16,
         client: &[u8; 32],
         cookie: &[u8; COOKIE_LEN],
+        version: &str,
         sealed: &[u8; SEALED_LEN],
     ) -> Option<Credentials> {
         let client_key = PublicKey::from(*client);
@@ -175,7 +177,7 @@ impl LoginKeys {
             &self.public,
             &epoch.public,
         )?;
-        let head = head(protocol, client, cookie);
+        let head = head(protocol, client, cookie, version);
         let plain =
             key.decrypt(&NONCE.into(), Payload { msg: sealed, aad: &head }).ok()?;
         let mut r = Reader::new(&plain);
@@ -193,14 +195,15 @@ impl LoginKeys {
 const NONCE: [u8; 12] = [0; 12];
 
 /// Everything in the datagram before the encrypted part, which is bound to it.
-fn head(protocol: u16, client: &[u8; 32], cookie: &[u8; COOKIE_LEN]) -> Vec<u8> {
+fn head(protocol: u16, client: &[u8; 32], cookie: &[u8; COOKIE_LEN], version: &str) -> Vec<u8> {
     let whole = ClientMsg::SealedLogin {
         protocol,
         client: *client,
         cookie: *cookie,
+        version: version.into(),
         sealed: [0; SEALED_LEN],
     };
-    let mut bytes = whole.encode().expect("its fields are of fixed sizes");
+    let mut bytes = whole.encode().expect("its fields are bounded");
     bytes.truncate(bytes.len() - SEALED_LEN);
     bytes
 }
@@ -246,11 +249,16 @@ pub fn answer(
     handle: &str,
     password: &str,
     port: &str,
+    version: &str,
 ) -> Option<ClientMsg> {
     let ServerMsg::LoginKey { lasting, passing, cookie } = offered else {
         return None;
     };
-    if handle.len() > MAX_NAME || password.len() > MAX_PASSWORD || port.len() > MAX_NAME {
+    if handle.len() > MAX_NAME
+        || password.len() > MAX_PASSWORD
+        || port.len() > MAX_NAME
+        || version.len() > MAX_VERSION
+    {
         return None;
     }
     let client = public_of(secret);
@@ -270,12 +278,13 @@ pub fn answer(
     // **Filled up to one length**, or the size of the datagram is the length of
     // the password.
     plain.resize(SEALED_LEN - SEALED_OVERHEAD, 0);
-    let head = head(PROTOCOL, &client, cookie);
+    let head = head(PROTOCOL, &client, cookie, version);
     let sealed = key.encrypt(&NONCE.into(), Payload { msg: &plain, aad: &head }).ok()?;
     Some(ClientMsg::SealedLogin {
         protocol: PROTOCOL,
         client,
         cookie: *cookie,
+        version: version.into(),
         sealed: sealed.try_into().ok()?,
     })
 }
@@ -294,15 +303,16 @@ mod tests {
         protocol: u16,
         client: [u8; 32],
         cookie: [u8; COOKIE_LEN],
+        version: String,
         sealed: [u8; SEALED_LEN],
     }
 
     fn login(keys: &LoginKeys, password: &str, now: Instant) -> Sent {
         let secret = [5; 32];
         let offered = keys.offer(HERE.into(), &public_of(&secret), now);
-        match answer(&secret, &offered, "Grisu", password, "alphax64").unwrap() {
-            ClientMsg::SealedLogin { protocol, client, cookie, sealed } => {
-                Sent { protocol, client, cookie, sealed }
+        match answer(&secret, &offered, "Grisu", password, "alphax64", "a1.1.2").unwrap() {
+            ClientMsg::SealedLogin { protocol, client, cookie, version, sealed } => {
+                Sent { protocol, client, cookie, version, sealed }
             }
             other => panic!("{other:?}"),
         }
@@ -310,7 +320,7 @@ mod tests {
 
     fn open(keys: &LoginKeys, from: SocketAddr, s: &Sent, now: Instant) -> Option<Credentials> {
         let epoch = keys.admit(from, &s.client, &s.cookie, now)?;
-        keys.open(&epoch, s.protocol, &s.client, &s.cookie, &s.sealed)
+        keys.open(&epoch, s.protocol, &s.client, &s.cookie, &s.version, &s.sealed)
     }
 
     #[test]
@@ -321,7 +331,7 @@ mod tests {
         let got = open(&keys, HERE.into(), &sent, now).unwrap();
         assert_eq!(got.handle, "Grisu");
         assert_eq!(got.password, "hunter2");
-        assert_eq!(got.port, "alphax64");
+        assert_eq!(got.port, "alphax64", "a1.1.2");
 
         for bit in 0..SEALED_LEN * 8 {
             let mut s = login(&keys, "hunter2", now);
@@ -331,6 +341,9 @@ mod tests {
         let mut other_version = login(&keys, "hunter2", now);
         other_version.protocol += 1;
         assert!(open(&keys, HERE.into(), &other_version, now).is_none());
+        let mut other_game = login(&keys, "hunter2", now);
+        other_game.version = "a1.2.0".into();
+        assert!(open(&keys, HERE.into(), &other_game, now).is_none());
     }
 
     /// Somebody in between has a short-lived key of their own to offer, and not
@@ -347,12 +360,12 @@ mod tests {
             unreachable!()
         };
         let mixed = ServerMsg::LoginKey { lasting: *real.public(), passing, cookie };
-        let Some(ClientMsg::SealedLogin { protocol, client, cookie, sealed }) =
-            answer(&secret, &mixed, "Grisu", "hunter2", "alphax64")
+        let Some(ClientMsg::SealedLogin { protocol, client, cookie, version, sealed }) =
+            answer(&secret, &mixed, "Grisu", "hunter2", "alphax64", "a1.1.2")
         else {
             unreachable!()
         };
-        let sent = Sent { protocol, client, cookie, sealed };
+        let sent = Sent { protocol, client, cookie, version, sealed };
         assert!(open(&between, HERE.into(), &sent, now).is_none());
     }
 
@@ -380,7 +393,7 @@ mod tests {
         let keys = LoginKeys::new([1; 32], now);
         let of = |password: &str| {
             let offered = keys.offer(HERE.into(), &public_of(&[5; 32]), now);
-            let msg = answer(&[5; 32], &offered, "Grisu", password, "alphax64").unwrap();
+            let msg = answer(&[5; 32], &offered, "Grisu", password, "alphax64", "a1.1.2").unwrap();
             msg.encode().unwrap()
         };
         let long = "x".repeat(MAX_PASSWORD);
@@ -394,8 +407,8 @@ mod tests {
         let now = Instant::now();
         let keys = LoginKeys::new([1; 32], now);
         let epoch = keys.epochs.lock().unwrap().0.clone();
-        assert!(keys.open(&epoch, PROTOCOL, &[0; 32], &[0; COOKIE_LEN], &[0; SEALED_LEN]).is_none());
+        assert!(keys.open(&epoch, PROTOCOL, &[0; 32], &[0; COOKIE_LEN], "", &[0; SEALED_LEN]).is_none());
         let bad = ServerMsg::LoginKey { lasting: [0; 32], passing: [0; 32], cookie: [0; COOKIE_LEN] };
-        assert!(answer(&[5; 32], &bad, "Grisu", "hunter2", "alphax64").is_none());
+        assert!(answer(&[5; 32], &bad, "Grisu", "hunter2", "alphax64", "a1.1.2").is_none());
     }
 }

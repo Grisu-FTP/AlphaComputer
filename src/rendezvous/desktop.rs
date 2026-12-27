@@ -99,6 +99,7 @@ pub struct PasswordLogin {
     network: IpAddr,
     client: [u8; 32],
     cookie: [u8; COOKIE_LEN],
+    pub(super) version: String,
     sealed: [u8; SEALED_LEN],
 }
 
@@ -122,7 +123,7 @@ impl PasswordLogin {
         if datagram.get(MAGIC.len()) != Some(&(MsgId::SealedLogin as u8)) {
             return None;
         }
-        let Ok(ClientMsg::SealedLogin { protocol, client, cookie, sealed }) =
+        let Ok(ClientMsg::SealedLogin { protocol, client, cookie, version, sealed }) =
             ClientMsg::decode(datagram)
         else {
             return None;
@@ -135,6 +136,7 @@ impl PasswordLogin {
             network: network_of(from.ip()),
             client,
             cookie,
+            version,
             sealed,
         })
     }
@@ -150,6 +152,7 @@ impl PasswordLogin {
             self.protocol,
             &self.client,
             &self.cookie,
+            &self.version,
             &self.sealed,
         );
         let Some(login) = opened else {

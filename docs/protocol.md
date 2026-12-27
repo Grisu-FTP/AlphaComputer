@@ -26,12 +26,14 @@ Sharing a world is a separate TCP port with its own format — see
   worth catching, not ignoring.
 - The protocol is checked at `Hello` **before any later field is interpreted**,
   and it alone decides that `Hello`'s layout.
-- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (9).** 5 and 6
+- **The server reads `OLDEST_PROTOCOL` (5) through `PROTOCOL` (10).** 5 and 6
   differ only in the `Hello`s, by a field appended at the end, so a protocol-5
   console is read exactly as it was; every other message is the same bytes in
   both. 7 changed no message: it added `PunchNowGuest`, which only a host at 7 or
   later is sent. 8 likewise: it added `StillPlayingWith`, which an older console
-  never sends. 9 changed only the password login, which no console sends. **A server older than a console refuses it** at `Hello`, as the
+  never sends. 9 changed only the password login, which no console sends. 10
+  appended a field to the `Hello`s again, and to the password login, and
+  otherwise only added messages. **A server older than a console refuses it** at `Hello`, as the
   rule has always been, so the server is updated before the consoles are. Raise `OLDEST_PROTOCOL` with `PROTOCOL` the next time
   anything *other* than the `Hello`s changes shape.
 
@@ -39,15 +41,17 @@ Sharing a world is a separate TCP port with its own format — see
 
 ```
 C -> S  0x01 Hello         u16 protocol, string identity, [32] public_key,
-                           string port                    (protocol 6; absent at 5)
+                           string port                    (from protocol 6)
+                           string version                 (from protocol 10)
 S -> C  0x02 Challenge     [32] nonce, addr reflexive
 C -> S  0x03 Auth          [64] signature, opt<string> platform_name
 S -> C  0x04 AuthOk        [16] token, string display_name, opt<string> handle,
                            bool first_claim, opt<string> key_fingerprint, u16 transfer_port
         0x05 AuthFail      string reason
-C -> S  0x07 AskLoginKey   u16 protocol, [32] client, [46] zeroes      (protocol 9)
+C -> S  0x07 AskLoginKey   u16 protocol, [32] client, [46] zeroes      (protocol 10)
 S -> C  0x08 LoginKey      [32] lasting, [32] passing, [16] cookie
-C -> S  0x09 SealedLogin   u16 protocol, [32] client, [16] cookie, [216] sealed
+C -> S  0x09 SealedLogin   u16 protocol, [32] client, [16] cookie,
+                           string version, [216] sealed
 ```
 
 `transfer_port` is protocol 3: the TCP port world sharing listens on, on the
@@ -114,6 +118,25 @@ console list opens to and the front page sums per namespace and port; and
 only on a Switch 2, so a `switch:` identity that last logged in with it is
 shown as a Switch 2.
 
+### The version
+
+`version` is **which version of the game** the build plays, as `a1.1.2` (at most
+16 bytes).
+
+- **Two consoles are introduced only when their versions could play together in
+  the real game**, which is when both spoke the same network protocol: a1.1.0 and
+  a1.1.2_01, or b1.7 and b1.7.3. The table is in `src/identity/version.rs`.
+- A version that is not in the table is introduced to itself alone, whatever its
+  case and hotfix suffix, so a new one works without a change here.
+- A world on a version that does not fit is left out of `SessionList`, and
+  `JoinRequest` for one gets an `Error` that names both.
+- **A console that names none is introduced to everybody**: one from before
+  protocol 10, an empty string, or something that is not a version. It is never
+  refused at `Hello` for it.
+- It is a label a console reports about itself. The consoles' own handshake is
+  what really keeps two versions apart.
+- A build that plays several versions logs in again when it changes.
+
 `reflexive` is the source address the server saw — the console's public address,
 free of charge, no STUN server needed.
 
@@ -140,7 +163,7 @@ key    first 32 bytes of SHA-512(
          || X25519(client, lasting) || X25519(client, passing)
          || client || lasting || passing)
 nonce  twelve zeroes
-aad    the datagram up to `sealed`: magic, id, protocol, client, cookie (55 bytes)
+aad    the datagram up to `sealed`: magic, id, protocol, client, cookie, version
 plain  string handle, string password, string port, then zeroes up to 200 bytes
 ```
 
@@ -162,6 +185,9 @@ The server checks the password the way the website does -- the same
 `verify_password_login`, the same Argon2 whether or not the username exists --
 and limits how often it may be wrong; see [identity.md](identity.md#passwords).
 
+**Protocol 9 had this login without a version**, and is refused: nothing had
+been built that sent it.
+
 **`HelloPassword` (0x06, protocols 5 to 8) carried the password as it was typed**
 and is gone. Nothing had shipped that sent it. Its id is not to be used again.
 
@@ -182,6 +208,7 @@ S -> C  0x11 KeepaliveAck    addr reflexive
 C -> S  0x12 StillPlaying    [16] token
 S -> C  0x13 PlaytimeAck     u16 credited_s, u32 total_s
 C -> S  0x14 StillPlayingWith [16] token, u8 count, [string name, bool guest; count]
+C -> S  0x15 StillPlayingIn  [16] token, u8 world, u8 count, [string name, bool guest; count]
 ```
 
 Every 10 s. Two jobs: holding the NAT mapping open, and re-learning the port
@@ -262,6 +289,97 @@ profile of that console, and false for one with a user of their own there.
   nobody else.
 
 Protocol 8 added it.
+
+### Singleplayer worlds
+
+**`StillPlayingIn` is either of the two pings with the kind of world it is in**:
+`world` is 1 for singleplayer and 2 for multiplayer. It is sent in their place,
+answered by the same `PlaytimeAck` and worth the same seconds.
+
+A singleplayer world needs nothing from this server, so reporting one is
+**optional and the player's choice**. A port that does it logs in like for
+anything else, in the background, and sends this every 5-10 s while the world is
+open. It never waits for an answer: a world must play the same with no network.
+Nothing is hosted and no session opens.
+
+What it gets the player is their hours, and being shown as playing to
+[their friends](#friends). **Neither the world's name nor anything about it is
+sent.**
+
+From an older ping the server only knows whether it introduced that console to
+anybody. It calls that multiplayer, and anything else singleplayer.
+
+**Achievements and stats will be messages of their own**, not fields of this one.
+A ping that is lost is made good by the next; an achievement that is lost has to
+be sent again until it is acknowledged. Adding a message costs older consoles
+nothing.
+
+Protocol 10 added it.
+
+## Friends
+
+```
+C -> S  0x30 AskFriends      [16] token, u32 known, u8 from
+S -> C  0x31 Friends         u32 state, u8 total, u8 from, u8 count, [FriendInfo; count]
+S -> C  0x32 FriendsSame     u32 state
+C -> S  0x33 AddFriend       [16] token, string name
+C -> S  0x34 RemoveFriend    [16] token, string handle
+S -> C  0x35 FriendStanding  string handle, string name, u8 standing
+
+FriendInfo   string handle, string name, u8 standing, u8 activity, string port, string version
+standing     0 none, 1 friends, 2 they asked, 3 you asked
+activity     0 offline, 1 online, 2 singleplayer, 3 multiplayer
+```
+
+**One question answers everything a friends screen shows**: who, the requests
+waiting either way, who is online and what they play. `state` stands for the
+whole list as it is now. A console sends the last one it was given as `known`,
+and while nothing has changed the answer is nine bytes. Ask every 10-15 s while
+the screen is open, and every minute or so for a notification.
+
+- Rows come by username, as many as fit. For the rest, ask with `known` 0 and
+  `from` where the last answer ended, until there are `total`. **Parts with
+  different `state`s are of different lists**: start over.
+- `AddFriend` asks, **and accepts when they have already asked**. `name` is a
+  username, or a display name only one player has. `RemoveFriend` ends a
+  friendship, declines a request or takes one back. Both can be sent again.
+- `port` and `version` are empty while somebody is offline, and `version` for a
+  build that does not say.
+- **A row that is not a friend is always offline**, or asking somebody would be a
+  way to watch them.
+- **Only accounts have friends.** A console on none gets an `Error`.
+- A console that asks too often (30 at once, then one a second) gets no answer.
+- At most 100 friends, 50 requests sent and 100 waiting.
+
+Protocol 10 added all of it. See [identity.md](identity.md#friends).
+
+## Being seen, and going
+
+```
+C -> S  0x16 Goodbye         [16] token
+C -> S  0x17 SetStatus       [16] token, bool shown
+S -> C  0x18 StatusSet       bool shown
+```
+
+**`Goodbye` ends a login at once**: its playtime is written, the session it hosts
+closes, its place as a guest is given back, and its friends see it offline. Without
+it all of that waits for 60 s of silence. It is sent once and **never answered**; a
+lost one costs that minute and nothing else.
+
+**`SetStatus` with `shown` 0 makes a player offline to everybody else**, on this
+console, in the menus and in any world. Everything still works and the hours still
+count, and the player's own profile page still says what they are doing.
+
+- **Every login starts shown.** A console that hides says so right after each
+  `AuthOk`, before anything else, and sends it again until `StatusSet` comes. A
+  friend who looks in between sees them for that round trip.
+- It is about friends. A session that is not `locked` is in the public list under
+  its host's name, so a port whose player hides should lock it.
+- On another console of the same account they are seen as that one says.
+
+A server from before protocol 11 answers both with an `Error` that begins "unknown
+message". Protocol 11 added them, and a console may send them whatever its `Hello`
+says it speaks.
 
 ## Hosting and joining
 

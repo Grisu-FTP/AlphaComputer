@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -16,14 +16,16 @@ use axum::{Form, Router};
 use serde::Deserialize;
 
 use crate::db::{ConsoleRow, Db, PlayedOn};
+use crate::friends::{self, FriendError, Player};
 use crate::identity::account::{
-    clean_display_name, resolve_display_name, Account, DisplayName, Handle,
+    clean_display_name, resolve_display_name, Account, AccountId, DisplayName, Handle,
 };
 use crate::identity::password;
 use crate::identity::platform_id::{Platform, PlatformId};
 use crate::rendezvous::server::Rendezvous;
 use crate::web::linkcode::{self, Viewer};
 use crate::web::pages;
+use crate::wire::msg::Standing;
 
 const COOKIE: &str = "ac_session";
 
@@ -41,6 +43,11 @@ pub fn router(state: WebState) -> Router {
         .route("/login/code", post(login_code))
         .route("/logout", post(logout))
         .route("/me", get(profile))
+        .route("/player", get(search_player))
+        .route("/player/{name}", get(player_page))
+        .route("/friends", get(friends_page))
+        .route("/friends/add", post(add_friend))
+        .route("/friends/remove", post(remove_friend))
         .route("/settings", get(settings))
         .route("/settings/name", post(set_name))
         .route("/settings/email", post(set_email))
@@ -400,13 +407,14 @@ fn consoles_for(state: &WebState, viewer: &Viewer) -> Vec<ConsoleRow> {
                 .db
                 .playtime_by_port_for(&identity.platform_id)
                 .unwrap_or_default();
-            let playing = state
-                .rendezvous
-                .lock()
-                .expect("rendezvous mutex poisoned")
-                .playing_with(&identity.platform_id)
-                .map(<[_]>::to_vec);
-            ConsoleRow { identity, stats, ports, playing }
+            let (playing, presence) = {
+                let r = state.rendezvous.lock().expect("rendezvous mutex poisoned");
+                (
+                    r.playing_with(&identity.platform_id).map(<[_]>::to_vec),
+                    r.own_presence(&identity.platform_id),
+                )
+            };
+            ConsoleRow { identity, stats, ports, playing, presence }
         })
         .collect()
 }
@@ -461,6 +469,169 @@ async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response 
     )
 }
 
+// ------------------------------------------------------------------- players
+
+#[derive(Deserialize)]
+struct NameQuery {
+    #[serde(default)]
+    name: String,
+}
+
+/// The search box, which cannot put what was typed in the path itself.
+async fn search_player(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<NameQuery>,
+) -> Response {
+    show_player(&state, &headers, &query.name, false)
+}
+
+async fn player_page(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    show_player(&state, &headers, &name, true)
+}
+
+/// **A player's page is at their username**, and a display name leads there.
+/// A display name may be several players', and then the visitor is shown them.
+fn show_player(state: &WebState, headers: &HeaderMap, name: &str, in_path: bool) -> Response {
+    let viewer = viewer(state, headers);
+    let signed_in = viewer.is_some();
+    let mut found = match friends::find(&state.db, name) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::error!(error = %e, "looking up a player");
+            return internal_error();
+        }
+    };
+    let player = match found.len() {
+        0 => {
+            return (
+                StatusCode::NOT_FOUND,
+                page(
+                    "No such player",
+                    signed_in,
+                    pages::message("No such player", &FriendError::Nobody.to_string()),
+                ),
+            )
+                .into_response()
+        }
+        1 => found.remove(0),
+        _ => return page("Players", signed_in, pages::players(name, &found)),
+    };
+    if !in_path || player.handle != name {
+        // A username is letters, digits and underscores, so it needs no
+        // encoding here.
+        return Redirect::to(&format!("/player/{}", player.handle)).into_response();
+    }
+
+    let me = viewer.and_then(|v| v.account);
+    let relation = match me {
+        None => pages::Relation::Stranger,
+        Some(me) if me == player.id => pages::Relation::Yourself,
+        Some(me) => match friends::standing(&state.db, me, player.id) {
+            Ok(standing) => pages::Relation::Other(standing),
+            Err(e) => {
+                tracing::error!(error = %e, "reading a friendship");
+                return internal_error();
+            }
+        },
+    };
+    // **Only a friend is told whether somebody is online**, and the page does
+    // not have it to show otherwise.
+    let may_see = matches!(
+        relation,
+        pages::Relation::Yourself | pages::Relation::Other(Standing::Friends)
+    );
+    let presence = may_see.then(|| {
+        let consoles: Vec<PlatformId> = state
+            .db
+            .identities_for(player.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| i.platform_id)
+            .collect();
+        state.rendezvous.lock().expect("rendezvous mutex poisoned").presence(&consoles)
+    });
+    let played_on = state.db.consoles_played_on(player.id).unwrap_or_default();
+    page(&player.name, signed_in, pages::player(&player, relation, presence.as_ref(), &played_on))
+}
+
+fn friends_list(state: &WebState, me: AccountId, error: Option<&str>) -> Response {
+    let list = match friends::list(&state.db, me) {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::error!(error = %e, "reading a friend list");
+            return internal_error();
+        }
+    };
+    let rows: Vec<_> = {
+        let r = state.rendezvous.lock().expect("rendezvous mutex poisoned");
+        list.into_iter()
+            .map(|f| {
+                let presence = r.presence(&f.consoles);
+                (f.player, f.standing, presence)
+            })
+            .collect()
+    };
+    page("Friends", true, pages::friends(&rows, error))
+}
+
+async fn friends_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    match require_account(&state, &headers) {
+        Ok(account) => friends_list(&state, account.id, None),
+        Err(response) => *response,
+    }
+}
+
+#[derive(Deserialize)]
+struct FriendForm {
+    handle: String,
+}
+
+async fn add_friend(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<FriendForm>,
+) -> Response {
+    change_friend(&state, &headers, &form.handle, |me, other| {
+        friends::add(&state.db, me, other.id).map(|_| ())
+    })
+}
+
+async fn remove_friend(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<FriendForm>,
+) -> Response {
+    change_friend(&state, &headers, &form.handle, |me, other| {
+        friends::remove(&state.db, me, other.id)
+    })
+}
+
+/// Both buttons are beside a player who is already found, so only a username
+/// will do.
+fn change_friend(
+    state: &WebState,
+    headers: &HeaderMap,
+    handle: &str,
+    change: impl FnOnce(AccountId, Player) -> anyhow::Result<()>,
+) -> Response {
+    let me = match require_account(state, headers) {
+        Ok(account) => account.id,
+        Err(response) => return *response,
+    };
+    let changed = friends::by_handle(&state.db, handle)
+        .and_then(|p| p.ok_or_else(|| FriendError::Nobody.into()))
+        .and_then(|other| change(me, other));
+    match changed {
+        Ok(()) => Redirect::to("/friends").into_response(),
+        Err(e) => friends_list(state, me, Some(&friends::reason(&e))),
+    }
+}
+
 fn settings_page(
     state: &WebState,
     account: &Account,
@@ -472,7 +643,7 @@ fn settings_page(
 }
 
 /// Re-reads the account so a page rendered after a change shows the new value.
-fn settings_after(state: &WebState, id: crate::identity::account::AccountId, notice: &str) -> Response {
+fn settings_after(state: &WebState, id: AccountId, notice: &str) -> Response {
     match state.db.account(id) {
         Ok(Some(account)) => settings_page(state, &account, None, Some(notice)),
         _ => internal_error(),
