@@ -451,6 +451,10 @@ async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response 
     let account = viewer.account.and_then(|id| state.db.account(id).ok().flatten());
     let consoles = consoles_for(&state, &viewer);
     let played_on = played_on_for(&state, &viewer, &consoles);
+    let shown = account.is_some().then(|| {
+        let r = state.rendezvous.lock().expect("rendezvous mutex poisoned");
+        r.presence(consoles.iter().map(|row| &row.identity.platform_id))
+    });
 
     // With an account the name is the account's; without one it comes from
     // whichever console is signed in.
@@ -465,7 +469,7 @@ async fn profile(State(state): State<WebState>, headers: HeaderMap) -> Response 
     page(
         "Profile",
         true,
-        pages::profile(&name, account.as_ref(), &consoles, &played_on),
+        pages::profile(&name, account.as_ref(), &consoles, &played_on, shown.as_ref()),
     )
 }
 

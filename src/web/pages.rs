@@ -42,6 +42,7 @@ header a:hover,button.link:hover{color:var(--accent)}
 header form{display:inline;margin:0}
 main{max-width:760px;margin:0 auto;padding:24px 16px}
 h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px;color:var(--accent)}
+h1 .status{color:var(--dim);font-size:13px;font-weight:normal;margin-left:8px}
 .sub{color:var(--dim);margin:0 0 24px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;margin:12px 0}
 table{width:100%;border-collapse:collapse}
@@ -273,14 +274,26 @@ would rather not.</p>"#,
 /// `played_on` is the *history* -- every console this player has ever played
 /// on, which is not the same list as `consoles` because a console that has
 /// been unlinked keeps the hours it played. See `migrations/0004_playtime.sql`.
+///
+/// `shown` is what this player's friends see, and `None` for a bare console,
+/// which cannot have any. It is only spelled out where it differs from what the
+/// player is really doing, which is while a console hides.
 pub fn profile(
     name: &DisplayName,
     account: Option<&Account>,
     consoles: &[ConsoleRow],
     played_on: &[PlayedOn],
+    shown: Option<&Presence>,
 ) -> String {
     let heading = escape(&name.label());
-    let mut out = format!("<h1>{heading}</h1>");
+    let own = consoles.iter().map(|row| &row.presence).max_by_key(|p| p.activity);
+    let mut doing = status(own.unwrap_or(&Presence::default()));
+    if let (Some(own), Some(shown)) = (own, shown) {
+        if own != shown {
+            doing.push_str(&format!(" (friends see: {})", status(shown)));
+        }
+    }
+    let mut out = titled(&heading, Some(&doing));
     if account.is_none() {
         out.push_str(
             r#"<p class="sub">No account, so this is the name your console's friend list reports.</p>"#,
@@ -301,13 +314,6 @@ pub fn profile(
                 .as_deref()
                 .map(escape)
                 .unwrap_or_else(|| r#"<span class="tag">none</span>"#.into()),
-        ));
-    }
-
-    if let Some(account) = account {
-        out.push_str(&format!(
-            r#"<p class="tag">What other players see: <a href="/player/{0}">/player/{0}</a></p>"#,
-            escape(account.handle.as_str()),
         ));
     }
 
@@ -421,6 +427,14 @@ fn playing_now(player: &str, consoles: &[ConsoleRow]) -> String {
     )
 }
 
+/// A player's name with what they are doing beside it. Both already escaped.
+fn titled(name: &str, doing: Option<&str>) -> String {
+    match doing {
+        Some(doing) => format!(r#"<h1>{name} <span class="status">{doing}</span></h1>"#),
+        None => format!("<h1>{name}</h1>"),
+    }
+}
+
 /// "Singleplayer &middot; a1.1.2 &middot; 3DAlpha". Escaped.
 fn status(p: &Presence) -> String {
     let activity = match p.activity {
@@ -479,14 +493,8 @@ pub fn player(
     presence: Option<&Presence>,
     played_on: &[PlayedOn],
 ) -> String {
-    let mut out = format!(
-        r#"<h1>{}</h1><p class="sub"><code>{}</code></p>"#,
-        escape(&player.name),
-        escape(&player.handle),
-    );
-    if let Some(presence) = presence {
-        out.push_str(&format!("<p>{}</p>", status(presence)));
-    }
+    let mut out = titled(&escape(&player.name), presence.map(status).as_deref());
+    out.push_str(&format!(r#"<p class="sub"><code>{}</code></p>"#, escape(&player.handle)));
     out.push_str(&match relation {
         Relation::Stranger => {
             r#"<p class="tag"><a href="/login">Sign in</a> to add friends.</p>"#.to_string()
@@ -796,7 +804,7 @@ mod tests {
             playing: Some(vec![Beside { name: "<b>Guest</b>".into(), guest: true }]),
             presence: Presence::default(),
         };
-        let html = profile(&name, None, &[row], &played_on);
+        let html = profile(&name, None, &[row], &played_on, None);
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(html.contains("&lt;img src=x"));
         assert!(!html.contains("<b>Guest"), "{html}");
@@ -995,7 +1003,7 @@ mod tests {
             playing: None,
             presence: Presence::default(),
         };
-        let html = profile(&name, None, &[row], &[]);
+        let html = profile(&name, None, &[row], &[], None);
         assert!(!html.contains("Last port"), "{html}");
         assert!(!html.contains("Playing now"), "in no world: {html}");
         assert!(html.contains("<details><summary>switch 2</summary></details>"), "{html}");

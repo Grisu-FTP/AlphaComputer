@@ -663,6 +663,17 @@ async fn a_players_page_shows_friends_what_they_play_and_nobody_their_console() 
         assert!(site.get(page, Some(&bert)).await.1.contains(playing), "{page}");
     }
 
+    // Beside the name, on both pages; and while she hides, her own page still
+    // says what she is doing, and what her friends are told instead.
+    let title = |doing: &str| format!(r#"<h1>Anna <span class="status">{doing}</span></h1>"#);
+    assert!(site.get("/me", Some(&anna)).await.1.contains(&title(playing)));
+    assert!(site.get("/player/anna", Some(&bert)).await.1.contains(&title(playing)));
+    send(ClientMsg::SetStatus { token, shown: false });
+    let hiding = title(&format!("{playing} (friends see: Offline)"));
+    assert!(site.get("/me", Some(&anna)).await.1.contains(&hiding));
+    assert!(site.get("/player/anna", Some(&bert)).await.1.contains(&title("Offline")));
+    send(ClientMsg::SetStatus { token, shown: true });
+
     for viewer in [None, Some(bert.as_str()), Some(anna.as_str())] {
         let body = site.get("/player/anna", viewer).await.1;
         for secret in [console.id(), &console.pretty(), "MiiName", "example.com"] {
