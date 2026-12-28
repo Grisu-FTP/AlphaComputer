@@ -116,7 +116,6 @@ pub fn home(
     };
     format!(
         r#"<h1>AlphaComputer</h1>
-<p class="sub">Matchmaking and NAT traversal for the Minecraft ports. Nobody opens a port.</p>
 <div class="panel"><table>
 <tr><th>Sessions open now</th><td class="num">{sessions_open}</td></tr>
 <tr><th>Relays in use now</th><td class="num">{relays_open}</td></tr>
@@ -381,7 +380,7 @@ pub fn profile(
         "—".into()
     };
     out.push_str(&format!(
-        r#"<h2>Play</h2><div class="panel"><table>
+        r#"<h2>Play Stats</h2><div class="panel"><table>
 <tr><th>Sessions hosted</th><td class="num">{}</td></tr>
 <tr><th>Sessions joined</th><td class="num">{}</td></tr>
 <tr><th>Connected directly</th><td class="num">{direct}</td></tr>
@@ -496,9 +495,7 @@ pub fn player(
     let mut out = titled(&escape(&player.name), presence.map(status).as_deref());
     out.push_str(&format!(r#"<p class="sub"><code>{}</code></p>"#, escape(&player.handle)));
     out.push_str(&match relation {
-        Relation::Stranger => {
-            r#"<p class="tag"><a href="/login">Sign in</a> to add friends.</p>"#.to_string()
-        }
+        Relation::Stranger => String::new(),
         Relation::Yourself => {
             r#"<p class="tag">This is you. Only your friends see whether you are online.</p>"#
                 .to_string()
@@ -508,7 +505,7 @@ pub fn player(
 
     let seconds: i64 = played_on.iter().map(|p| p.seconds).sum();
     out.push_str(&format!(
-        r#"<h2>Play</h2><div class="panel"><table>
+        r#"<h2>Play Time</h2><div class="panel"><table>
 <tr><th>Hours played</th><td class="num">{}</td></tr>"#,
         hours(seconds)
     ));
