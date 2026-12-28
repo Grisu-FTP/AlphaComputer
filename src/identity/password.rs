@@ -26,8 +26,6 @@ use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 /// bounded by something other than the HTTP body limit.
 pub const MAX_LEN: usize = 1024;
 
-pub const MAX_EMAIL_LEN: usize = 254;
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PasswordError {
     #[error("please enter a password")]
@@ -38,14 +36,6 @@ pub enum PasswordError {
     Mismatch,
     #[error("the password could not be hashed")]
     HashFailed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum EmailError {
-    #[error("that does not look like an email address")]
-    Malformed,
-    #[error("an email address may be at most {MAX_EMAIL_LEN} characters")]
-    TooLong,
 }
 
 /// Checks a password before it is hashed.
@@ -172,36 +162,6 @@ impl Place {
     }
 }
 
-/// Email is optional everywhere and nothing is sent yet, so this checks shape
-/// and length and no more. **Over-validating email addresses rejects real ones**
-/// -- the grammar is far more permissive than most patterns allow.
-pub fn clean_email(raw: &str) -> Result<Option<String>, EmailError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.len() > MAX_EMAIL_LEN {
-        return Err(EmailError::TooLong);
-    }
-    let Some((local, domain)) = trimmed.split_once('@') else {
-        return Err(EmailError::Malformed);
-    };
-    // One `@`, something either side, a dot in the domain, no whitespace.
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || !domain.contains('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || trimmed.chars().any(char::is_whitespace)
-    {
-        return Err(EmailError::Malformed);
-    }
-    // Stored folded: addresses are compared case-insensitively in practice, and
-    // this column will carry a UNIQUE index.
-    Ok(Some(trimmed.to_ascii_lowercase()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,29 +239,5 @@ mod tests {
         verify_dummy("anything");
         verify_dummy("");
         verify_dummy(&"x".repeat(1000));
-    }
-
-    #[test]
-    fn emails_are_optional_and_loosely_checked() {
-        assert_eq!(clean_email(""), Ok(None));
-        assert_eq!(clean_email("   "), Ok(None));
-        assert_eq!(clean_email("Spam@Grisu.app"), Ok(Some("spam@grisu.app".into())));
-        // Real addresses that a stricter pattern would wrongly reject.
-        assert!(clean_email("a+b.c-d_e@sub.example.co.uk").is_ok());
-        assert!(clean_email("\"odd\"@example.com").is_ok());
-    }
-
-    #[test]
-    fn malformed_emails_are_refused() {
-        for bad in [
-            "no-at-sign", "@example.com", "user@", "user@@example.com",
-            "user@nodot", "user@.com", "user@example.", "user name@example.com",
-        ] {
-            assert_eq!(clean_email(bad), Err(EmailError::Malformed), "{bad}");
-        }
-        assert_eq!(
-            clean_email(&format!("{}@example.com", "x".repeat(300))),
-            Err(EmailError::TooLong)
-        );
     }
 }

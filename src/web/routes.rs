@@ -50,7 +50,6 @@ pub fn router(state: WebState) -> Router {
         .route("/friends/remove", post(remove_friend))
         .route("/settings", get(settings))
         .route("/settings/name", post(set_name))
-        .route("/settings/email", post(set_email))
         .route("/settings/password", post(set_password))
         .route("/settings/link", post(link_console))
         .route("/settings/unlink", post(unlink_console))
@@ -186,8 +185,6 @@ async fn home(State(state): State<WebState>, headers: HeaderMap) -> Response {
 struct RegisterForm {
     username: String,
     display: String,
-    #[serde(default)]
-    email: String,
     password: String,
     confirm: String,
 }
@@ -196,7 +193,7 @@ async fn register_page(State(state): State<WebState>, headers: HeaderMap) -> Res
     if viewer(&state, &headers).is_some() {
         return Redirect::to("/me").into_response();
     }
-    page("Register", false, pages::register(None, "", "", ""))
+    page("Register", false, pages::register(None, "", ""))
 }
 
 async fn register_submit(
@@ -212,7 +209,7 @@ async fn register_submit(
             page(
                 "Register",
                 false,
-                pages::register(Some(&error), &form.username, &form.display, &form.email),
+                pages::register(Some(&error), &form.username, &form.display),
             ),
         )
             .into_response()
@@ -226,10 +223,6 @@ async fn register_submit(
         Ok(name) => name,
         Err(e) => return refill(e.to_string()),
     };
-    let email = match password::clean_email(&form.email) {
-        Ok(email) => email,
-        Err(e) => return refill(e.to_string()),
-    };
     let (fresh, confirm) = (form.password.clone(), form.confirm.clone());
     let hash = match off_the_server(move || password::prepare(&fresh, &confirm)).await {
         Ok(Ok(hash)) => hash,
@@ -239,7 +232,7 @@ async fn register_submit(
 
     let account = match state
         .db
-        .register_account(&handle, &display, &hash, email.as_deref())
+        .register_account(&handle, &display, &hash)
     {
         Ok(account) => account,
         Err(e) => return refill(e.to_string()),
@@ -678,34 +671,6 @@ async fn set_name(
     match clean_display_name(&form.display) {
         Ok(name) => match state.db.set_display_name(account.id, &name) {
             Ok(()) => settings_after(&state, account.id, "Saved."),
-            Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
-        },
-        Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
-    }
-}
-
-#[derive(Deserialize)]
-struct EmailForm {
-    #[serde(default)]
-    email: String,
-}
-
-async fn set_email(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Form(form): Form<EmailForm>,
-) -> Response {
-    let account = match require_account(&state, &headers) {
-        Ok(account) => account,
-        Err(response) => return *response,
-    };
-    match password::clean_email(&form.email) {
-        Ok(email) => match state.db.set_email(account.id, email.as_deref()) {
-            Ok(()) => settings_after(
-                &state,
-                account.id,
-                if email.is_some() { "Email saved." } else { "Email removed." },
-            ),
             Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),
         },
         Err(e) => settings_page(&state, &account, Some(&e.to_string()), None),

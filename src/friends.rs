@@ -55,7 +55,7 @@ pub fn reason(e: &anyhow::Error) -> String {
     }
 }
 
-/// An account as everybody may see it: **no email and no consoles**.
+/// An account as everybody may see it: **no consoles**.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Player {
     pub id: AccountId,
@@ -257,7 +257,7 @@ mod tests {
     use crate::identity::account::Handle;
 
     fn account(db: &Db, handle: &str, name: &str) -> AccountId {
-        db.register_account(&Handle::new(handle).unwrap(), name, "", None).unwrap().id
+        db.register_account(&Handle::new(handle).unwrap(), name, "").unwrap().id
     }
 
     fn why<T: std::fmt::Debug>(r: Result<T>) -> FriendError {

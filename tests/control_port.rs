@@ -29,7 +29,7 @@ fn alone(test: impl Future<Output = ()>) {
 async fn start() -> SocketAddr {
     let db = Arc::new(Db::in_memory().unwrap());
     let hash = password::hash("a good long password").unwrap();
-    db.register_account(&Handle::new("grisu").unwrap(), "Grisu", &hash, None).unwrap();
+    db.register_account(&Handle::new("grisu").unwrap(), "Grisu", &hash).unwrap();
     let rendezvous = Arc::new(Mutex::new(Rendezvous::new(Arc::clone(&db), 64, 8, false, None)));
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();

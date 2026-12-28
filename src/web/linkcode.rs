@@ -408,7 +408,7 @@ mod tests {
         use crate::identity::account::Handle;
         let (db, _) = setup();
         let account = db
-            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", "$fake$hash", None)
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", "$fake$hash")
             .unwrap();
         let token = open_account_session(&db, account.id).unwrap();
         let viewer = whoami(&db, &token).unwrap().unwrap();
@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(whoami(&db, &token).unwrap().unwrap().account, None);
 
         let account = db
-            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", "$fake$hash", None)
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", "$fake$hash")
             .unwrap();
         db.link_identity(&id, account.id).unwrap();
 

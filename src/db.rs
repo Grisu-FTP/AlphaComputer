@@ -74,10 +74,17 @@ const MIGRATIONS: &[Migration] = &[
         version: 11,
         sql: include_str!("../migrations/0011_friends.sql"),
     },
+    Migration {
+        version: 12,
+        sql: include_str!("../migrations/0012_no_email.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
+
+/// The migration that dropped the players' email addresses.
+const EMAILS_DROPPED: i32 = 12;
 
 /// Applies whatever is missing.
 ///
@@ -95,6 +102,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         adopt_unversioned(conn)?;
         version = 1;
     }
+    let had_emails = (1..EMAILS_DROPPED).contains(&version);
 
     for migration in MIGRATIONS {
         if migration.version <= version {
@@ -109,6 +117,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         tx.commit()?;
         tracing::info!(version = migration.version, "applied schema migration");
         version = migration.version;
+    }
+
+    if had_emails {
+        // Not in the migration: `VACUUM` cannot run inside a transaction. The
+        // checkpoint is what puts the rewritten pages in the file itself, and
+        // empties the log of the old ones. The column is gone either way, so a
+        // full disk here is not worth refusing to start over.
+        let erased = conn
+            .execute_batch("VACUUM")
+            .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
+        if let Err(e) = erased {
+            tracing::warn!(
+                error = %e,
+                "old email addresses may remain in the database's free space; run VACUUM by hand"
+            );
+        }
     }
     Ok(())
 }
@@ -450,7 +474,7 @@ impl Db {
     pub fn account_by_handle(&self, handle: &str) -> Result<Option<Account>> {
         self.with(|conn| {
             conn.query_row(
-                "SELECT id, handle, display_name, email FROM account WHERE handle_folded = ?1",
+                "SELECT id, handle, display_name FROM account WHERE handle_folded = ?1",
                 params![handle.to_ascii_lowercase()],
                 map_account,
             )
@@ -471,7 +495,6 @@ impl Db {
         handle: &Handle,
         display_name: &str,
         password_hash: &str,
-        email: Option<&str>,
     ) -> Result<Account> {
         let now = now_unix();
         self.with(|conn| {
@@ -483,26 +506,15 @@ impl Db {
             if taken {
                 return Err(AccountError::HandleTaken(handle.as_str().into()).into());
             }
-            if let Some(email) = email {
-                let used: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM account WHERE email = ?1)",
-                    params![email],
-                    |row| row.get(0),
-                )?;
-                if used {
-                    return Err(AccountError::EmailTaken.into());
-                }
-            }
             conn.execute(
                 "INSERT INTO account
-                   (handle_folded, handle, display_name, password_hash, email, created_at, save_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, randomblob(16))",
+                   (handle_folded, handle, display_name, password_hash, created_at, save_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, randomblob(16))",
                 params![
                     handle.folded(),
                     handle.as_str(),
                     display_name,
                     password_hash,
-                    email,
                     now
                 ],
             )?;
@@ -510,7 +522,6 @@ impl Db {
                 id: AccountId(conn.last_insert_rowid()),
                 handle: handle.clone(),
                 display_name: display_name.to_string(),
-                email: email.map(str::to_string),
             })
         })
     }
@@ -524,10 +535,10 @@ impl Db {
     pub fn verify_password_login(&self, username: &str, password: &str) -> Result<Option<Account>> {
         let row: Option<(Account, String)> = self.with(|conn| {
             conn.query_row(
-                "SELECT id, handle, display_name, email, password_hash
+                "SELECT id, handle, display_name, password_hash
                  FROM account WHERE handle_folded = ?1",
                 params![username.trim().to_ascii_lowercase()],
-                |row| Ok((map_account(row)?, row.get::<_, String>(4)?)),
+                |row| Ok((map_account(row)?, row.get::<_, String>(3)?)),
             )
             .optional()
             .map_err(Into::into)
@@ -564,26 +575,6 @@ impl Db {
             )
             .optional()
             .map_err(Into::into)
-        })
-    }
-
-    pub fn set_email(&self, account: AccountId, email: Option<&str>) -> Result<()> {
-        self.with(|conn| {
-            if let Some(email) = email {
-                let used: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM account WHERE email = ?1 AND id != ?2)",
-                    params![email, account.0],
-                    |row| row.get(0),
-                )?;
-                if used {
-                    return Err(AccountError::EmailTaken.into());
-                }
-            }
-            conn.execute(
-                "UPDATE account SET email = ?1 WHERE id = ?2",
-                params![email, account.0],
-            )?;
-            Ok(())
         })
     }
 
@@ -1170,7 +1161,6 @@ fn map_account(row: &rusqlite::Row) -> rusqlite::Result<Account> {
         // fall back rather than fail a page load.
         handle: Handle::new(&handle).unwrap_or_else(|_| Handle::new("player").expect("valid")),
         display_name: row.get(2)?,
-        email: row.get(3)?,
     })
 }
 
@@ -1225,7 +1215,7 @@ fn read_identity(conn: &Connection, id: &PlatformId) -> Result<Option<Identity>>
 
 fn read_account(conn: &Connection, id: AccountId) -> Result<Option<Account>> {
     conn.query_row(
-        "SELECT id, handle, display_name, email FROM account WHERE id = ?1",
+        "SELECT id, handle, display_name FROM account WHERE id = ?1",
         params![id.0],
         map_account,
     )
@@ -1427,7 +1417,7 @@ mod tests {
     /// Registers and links in one step, which is what most of these tests want.
     fn account_with(db: &Db, handle: &str, name: &str, id: &PlatformId) -> Account {
         let account = db
-            .register_account(&Handle::new(handle).unwrap(), name, "$argon2id$placeholder", None)
+            .register_account(&Handle::new(handle).unwrap(), name, "$argon2id$placeholder")
             .unwrap();
         db.link_identity(id, account.id).unwrap();
         account
@@ -1514,7 +1504,7 @@ mod tests {
         db.record_login(&b, &key(2), None, true, b.platform().default_port()).unwrap();
         account_with(&db, "Grisu", "A", &a);
         let clash = db.register_account(
-            &Handle::new("GRISU").unwrap(), "B", "$argon2id$placeholder", None);
+            &Handle::new("GRISU").unwrap(), "B", "$argon2id$placeholder");
         assert!(clash.is_err(), "a differently-cased handle must not be free");
         assert!(db.account_by_handle("grisu").is_ok_and(|o| o.is_some()));
     }
@@ -1798,7 +1788,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let hash = crate::identity::password::hash("a good long password").unwrap();
         let account = db
-            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash, None)
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash)
             .unwrap();
         assert!(db.identities_for(account.id).unwrap().is_empty());
         assert_eq!(db.account(account.id).unwrap().unwrap().handle.as_str(), "Grisu");
@@ -1808,7 +1798,7 @@ mod tests {
     fn a_password_login_accepts_the_right_password_and_nothing_else() {
         let db = Db::in_memory().unwrap();
         let hash = crate::identity::password::hash("a good long password").unwrap();
-        db.register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash, None)
+        db.register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash)
             .unwrap();
 
         assert!(db
@@ -1832,7 +1822,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let first = crate::identity::password::hash("the first password").unwrap();
         let account = db
-            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &first, None)
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &first)
             .unwrap();
         let second = crate::identity::password::hash("the second password").unwrap();
         db.set_password_hash(account.id, &second).unwrap();
@@ -1849,7 +1839,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let hash = crate::identity::password::hash("a good long password").unwrap();
         let account = db
-            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash, None)
+            .register_account(&Handle::new("Grisu").unwrap(), "Grisu", &hash)
             .unwrap();
         let who = PlatformId::new(Platform::Pc, "grisu").unwrap();
 
@@ -1869,45 +1859,6 @@ mod tests {
         let second = db.record_password_login(&who, account.id, Port::Alphax64).unwrap();
         assert!(!second.first_claim);
         assert_eq!(second.account.map(|a| a.id), Some(account.id));
-    }
-
-    #[test]
-    fn an_email_is_optional_and_unique_when_present() {
-        let db = Db::in_memory().unwrap();
-        let hash = "$argon2id$placeholder";
-        // Any number of accounts may have none.
-        db.register_account(&Handle::new("NoMailA").unwrap(), "A", hash, None).unwrap();
-        db.register_account(&Handle::new("NoMailB").unwrap(), "B", hash, None).unwrap();
-
-        let account = db
-            .register_account(&Handle::new("Grisu").unwrap(), "G", hash, Some("a@b.com"))
-            .unwrap();
-        assert_eq!(account.email.as_deref(), Some("a@b.com"));
-
-        let clash = db.register_account(&Handle::new("Other").unwrap(), "O", hash, Some("a@b.com"));
-        assert!(clash.is_err(), "an address may be on only one account");
-
-        // It can be changed and removed.
-        db.set_email(account.id, Some("c@d.com")).unwrap();
-        assert_eq!(db.account(account.id).unwrap().unwrap().email.as_deref(), Some("c@d.com"));
-        db.set_email(account.id, None).unwrap();
-        assert_eq!(db.account(account.id).unwrap().unwrap().email, None);
-    }
-
-    /// Setting an address another account already holds must be refused, but
-    /// re-setting your own must not be.
-    #[test]
-    fn changing_an_email_respects_other_accounts() {
-        let db = Db::in_memory().unwrap();
-        let hash = "$argon2id$placeholder";
-        let a = db
-            .register_account(&Handle::new("Aaa").unwrap(), "A", hash, Some("a@b.com"))
-            .unwrap();
-        let b = db
-            .register_account(&Handle::new("Bbb").unwrap(), "B", hash, Some("c@d.com"))
-            .unwrap();
-        assert!(db.set_email(b.id, Some("a@b.com")).is_err());
-        assert!(db.set_email(a.id, Some("a@b.com")).is_ok(), "its own address");
     }
 
     #[test]
@@ -2051,7 +2002,6 @@ CREATE TABLE IF NOT EXISTS play_stats (
         // The account survived, and has the new columns.
         let account = db.account_by_handle("grisu").unwrap().unwrap();
         assert_eq!(account.display_name, "Grisu the Builder");
-        assert_eq!(account.email, None);
 
         // Its console is still linked.
         assert_eq!(db.identities_for(account.id).unwrap().len(), 1);
@@ -2068,10 +2018,50 @@ CREATE TABLE IF NOT EXISTS play_stats (
             .verify_password_login("grisu", "a good long password")
             .unwrap()
             .is_some());
-        db.set_email(account.id, Some("a@b.com")).unwrap();
 
         // Adoption stamps v1 and the later migrations still run on top of it.
         assert_eq!(db.totals().unwrap().worlds_transferred, 0);
+    }
+
+    /// The column going is not enough: SQLite leaves the old bytes in the file's
+    /// free space and its log, where anybody handed a copy could read them.
+    #[test]
+    fn an_email_address_stored_before_they_were_dropped_is_nowhere_in_the_file() {
+        const ADDRESS: &str = "somebody@example.com";
+        let handle = tempdir::Handle::new();
+        let path = handle.path();
+        let holds_it = || {
+            [path.clone(), format!("{path}-wal")].iter().any(|file| {
+                std::fs::read(file)
+                    .unwrap_or_default()
+                    .windows(ADDRESS.len())
+                    .any(|bytes| bytes == ADDRESS.as_bytes())
+            })
+        };
+
+        let conn = Connection::open(&path).unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < EMAILS_DROPPED) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 11").unwrap();
+        conn.execute(
+            "INSERT INTO account (handle_folded, handle, display_name, password_hash, email,
+                                  created_at, save_id)
+             VALUES ('grisu', 'Grisu', 'Grisu the Builder', '', ?1, 1, randomblob(16))",
+            params![ADDRESS],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(holds_it(), "the test must start from a file with an address in it");
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(!db.with(|conn| has_column(conn, "account", "email")).unwrap());
+        assert!(!holds_it(), "while the server runs");
+        let account = db.account_by_handle("grisu").unwrap().unwrap();
+        assert_eq!(account.display_name, "Grisu the Builder", "the account itself stays");
+        drop(db);
+        assert!(!holds_it(), "and after it stops");
     }
 
     /// Opening the same file twice must not try to migrate it again.

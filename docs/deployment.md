@@ -159,6 +159,10 @@ sqlite3 alphacomputer.db "SELECT platform_id, account_id, datetime(claimed_at, '
   datetime(last_seen, 'unixepoch') FROM identity WHERE platform = 'pc' AND public_key IS NOT NULL"
 ```
 
+**Migration 12 deletes every email address** and rewrites the file so none is left
+in its free space. Backups made before it still hold them: delete those once the
+upgrade has settled.
+
 **Never edit a migration that has shipped.** Add another. `CREATE TABLE IF NOT
 EXISTS` is not a migration and will silently skip a table that already exists.
 

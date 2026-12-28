@@ -282,7 +282,7 @@ password**. A console that never visits the site plays normally, under its
 friend-list name.
 
 ```
-register   username + password (+ optional email)   ->  account exists
+register   username + password                      ->  account exists
 sign in    username + password                      ->  account session
 link       code shown on the console, typed in      ->  console joins the account
 ```
@@ -326,9 +326,8 @@ cost, so raising the cost later does not invalidate existing hashes.
 - A stored hash that will not parse returns `false` rather than erroring: a
   corrupt row fails closed.
 
-Email is optional, folded to lowercase, unique among the addresses that are set
-(a partial index, so any number of accounts may have none), and **nothing is sent
-to it yet**. It exists so password recovery has somewhere to go when it is built.
+**No email address is asked for or stored.** One was, for a password recovery that
+was never built; migration 12 drops them, because what is not kept cannot leak.
 
 ### The encrypted login
 
@@ -445,7 +444,7 @@ rule above, and its friends would go with it.
   request shows nothing until it is accepted.
 - `/player/<name>` is public, and has the names, the hours and the kinds of
   console they were played on. Not the consoles' ids, not their friend-list
-  names, not the email, and not that the player is online.
+  names, and not that the player is online.
 - **The page is at the username.** A display name leads there. Usernames are
   looked up first, so taking somebody's username as a display name does not get
   their page; when several players have a display name they are listed.
@@ -508,7 +507,7 @@ console moving to a second account cannot carry hours the first has counted.
   list; it is not worth money, and it holds no world data. A world shared on the
   transfer port belongs to the console's login rather than the account, and is
   gone when that login is.
-- **Password recovery.** There is none, because nothing can send email yet. An
+- **Password recovery.** There is none, and no email address is kept to build it on. An
   account whose password is lost is an operator problem today.
 
 ## The `other` namespace

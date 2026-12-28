@@ -256,7 +256,6 @@ fn link_to_new_account(db: &Db, console: &Console) -> alphacomputer::identity::a
             &Handle::new("Grisu").unwrap(),
             "Grisu the Builder",
             &alphacomputer::identity::password::hash("a good long password").unwrap(),
-            None,
         )
         .unwrap();
     db.link_identity(&console.identity, account.id).unwrap();
@@ -816,7 +815,6 @@ fn linking_an_account_changes_the_name_the_server_reports() {
             &Handle::new("Grisu").unwrap(),
             "Grisu the Builder",
             &alphacomputer::identity::password::hash("a good long password").unwrap(),
-            Some("grisu@example.com"),
         )
         .unwrap();
     db.link_identity(&console.identity, account.id).unwrap();
@@ -848,7 +846,6 @@ fn a_console_can_leave_its_account_from_the_console() {
             &Handle::new("Grisu").unwrap(),
             "Grisu the Builder",
             &alphacomputer::identity::password::hash("a good long password").unwrap(),
-            Some("grisu@example.com"),
         )
         .unwrap();
     db.link_identity(&console.identity, account.id).unwrap();
@@ -901,7 +898,6 @@ fn a_pc_login_authenticates_with_a_password_not_a_key() {
         &Handle::new("Grisu").unwrap(),
         "Grisu the Builder",
         &alphacomputer::identity::password::hash("a good long password").unwrap(),
-        None,
     )
     .unwrap();
 
@@ -944,7 +940,6 @@ fn a_wrong_pc_password_is_refused_without_a_key_exchange() {
         &Handle::new("Grisu").unwrap(),
         "Grisu",
         &alphacomputer::identity::password::hash("a good long password").unwrap(),
-        None,
     )
     .unwrap();
     let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
@@ -971,7 +966,6 @@ fn a_pc_login_has_no_link_code_or_unlink() {
         &Handle::new("Grisu").unwrap(),
         "Grisu",
         &alphacomputer::identity::password::hash("a good long password").unwrap(),
-        None,
     )
     .unwrap();
     let addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
@@ -1094,7 +1088,6 @@ fn playtime_adds_up_across_the_consoles_on_an_account() {
             &Handle::new("Grisu").unwrap(),
             "Grisu the Builder",
             &alphacomputer::identity::password::hash("a good long password").unwrap(),
-            None,
         )
         .unwrap();
     db.link_identity(&ctr.identity, account.id).unwrap();
@@ -1404,7 +1397,6 @@ fn several_users_on_one_wii_u_are_several_players() {
                 &Handle::new(handle).unwrap(),
                 handle,
                 &alphacomputer::identity::password::hash("a good long password").unwrap(),
-                None,
             )
             .unwrap();
         db.link_identity(&console.identity, account.id).unwrap();
@@ -1673,7 +1665,7 @@ fn a_console_that_stops_playing_has_nobody_beside_it() {
 /// Registers an account and puts `console` on it.
 fn on_account(db: &Db, console: &Console, handle: &str, name: &str) {
     use alphacomputer::identity::account::Handle;
-    let account = db.register_account(&Handle::new(handle).unwrap(), name, "", None).unwrap();
+    let account = db.register_account(&Handle::new(handle).unwrap(), name, "").unwrap();
     db.link_identity(&console.identity, account.id).unwrap();
 }
 

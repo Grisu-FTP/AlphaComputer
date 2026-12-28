@@ -225,7 +225,7 @@ pub fn login(error: Option<&str>) -> String {
 
 /// The register page. `prefill` keeps what the player typed when something else
 /// on the form was wrong -- never the password, which is retyped.
-pub fn register(error: Option<&str>, username: &str, display: &str, email: &str) -> String {
+pub fn register(error: Option<&str>, username: &str, display: &str) -> String {
     let err = error
         .map(|e| format!(r#"<p class="err">{}</p>"#, escape(e)))
         .unwrap_or_default();
@@ -243,9 +243,6 @@ Link the consoles afterwards.</p>
 <label for="display" style="margin-top:12px">Display name &mdash; what other players see</label>
 <input id="display" name="display" value="{d}" autocomplete="nickname" required maxlength="{dmax}">
 
-<label for="email" style="margin-top:12px">Email &mdash; optional</label>
-<input id="email" name="email" type="email" value="{e}" autocomplete="email" maxlength="254">
-
 <label for="password" style="margin-top:12px">Password</label>
 <input id="password" name="password" type="password" autocomplete="new-password" required>
 
@@ -254,16 +251,12 @@ Link the consoles afterwards.</p>
 
 <p><button type="submit">Register</button></p>
 </form>
-</div>
-<p class="tag">Nothing is sent to your email address yet &mdash; it is stored so that
-password recovery has somewhere to go when it is built. Leave it blank if you
-would rather not.</p>"#,
+</div>"#,
         min = crate::identity::account::MIN_HANDLE_LEN,
         max = crate::identity::account::MAX_HANDLE_LEN,
         dmax = MAX_DISPLAY_NAME_LEN,
         u = escape(username),
         d = escape(display),
-        e = escape(email),
     )
 }
 
@@ -304,15 +297,9 @@ pub fn profile(
             r#"<div class="panel"><table>
 <tr><th>Username</th><td><code>{}</code></td></tr>
 <tr><th>Display name</th><td>{}</td></tr>
-<tr><th>Email</th><td>{}</td></tr>
 </table></div>"#,
             escape(account.handle.as_str()),
             escape(&account.display_name),
-            account
-                .email
-                .as_deref()
-                .map(escape)
-                .unwrap_or_else(|| r#"<span class="tag">none</span>"#.into()),
         ));
     }
 
@@ -676,14 +663,6 @@ pub fn settings(
 <p><button type="submit">Save</button></p>
 </form></div>
 
-<div class="panel"><h2>Email</h2>
-<p class="tag">Optional, and nothing is sent to it yet. Clear the box to remove it.</p>
-<form method="post" action="/settings/email">
-<label for="email">Email address</label>
-<input id="email" name="email" type="email" value="{}" maxlength="254">
-<p><button type="submit">Save</button></p>
-</form></div>
-
 <div class="panel"><h2>Password</h2>
 <form method="post" action="/settings/password">
 <label for="current">Current password</label>
@@ -697,7 +676,6 @@ pub fn settings(
         escape(account.handle.as_str()),
         escape(&account.display_name),
         MAX_DISPLAY_NAME_LEN,
-        account.email.as_deref().map(escape).unwrap_or_default(),
     ));
 
     out.push_str(r#"<div class="panel"><h2>Linked consoles</h2><table>

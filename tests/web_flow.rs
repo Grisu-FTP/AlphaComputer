@@ -118,7 +118,7 @@ impl Site {
 }
 
 const GOOD: &str =
-    "username=Grisu&display=Grisu+the+Builder&email=grisu%40example.com\
+    "username=Grisu&display=Grisu+the+Builder\
      &password=a+good+long+password&confirm=a+good+long+password";
 
 #[tokio::test]
@@ -139,7 +139,7 @@ async fn register_then_sign_in_then_link_a_console() {
     // The profile shows the account name, not a console's.
     let (_, body, _) = site.get("/me", Some(&token)).await;
     assert!(body.contains("Grisu the Builder"));
-    assert!(body.contains("grisu@example.com"));
+    assert!(!body.contains("email"), "no address is asked for");
 
     // Link a console with the code it printed.
     let (console, code) = site.console_code(0x1111_1111, "MiiName");
@@ -198,16 +198,14 @@ async fn registration_refuses_bad_input_and_keeps_what_was_typed() {
     let site = Site::new();
 
     let cases = [
-        ("username=ab&display=D&email=&password=a+good+long+password&confirm=a+good+long+password",
+        ("username=ab&display=D&password=a+good+long+password&confirm=a+good+long+password",
          "3-20 characters"),
-        ("username=Grisu&display=D&email=&password=&confirm=", "enter a password"),
-        ("username=Grisu&display=D&email=&password=a+good+long+password&confirm=different",
+        ("username=Grisu&display=D&password=&confirm=", "enter a password"),
+        ("username=Grisu&display=D&password=a+good+long+password&confirm=different",
          "do not match"),
-        ("username=Grisu&display=D&email=nonsense&password=a+good+long+password&confirm=a+good+long+password",
-         "does not look like an email"),
-        ("username=Grisu&display=&email=&password=a+good+long+password&confirm=a+good+long+password",
+        ("username=Grisu&display=&password=a+good+long+password&confirm=a+good+long+password",
          "display name"),
-        ("username=admin&display=D&email=&password=a+good+long+password&confirm=a+good+long+password",
+        ("username=admin&display=D&password=a+good+long+password&confirm=a+good+long+password",
          "reserved"),
     ];
     for (form, expected) in cases {
@@ -221,12 +219,11 @@ async fn registration_refuses_bad_input_and_keeps_what_was_typed() {
     let (_, body, _) = site
         .post(
             "/register",
-            "username=ab&display=Grisu&email=a%40b.com&password=hunter2&confirm=hunter2",
+            "username=ab&display=Grisu&password=hunter2&confirm=hunter2",
             None,
         )
         .await;
     assert!(body.contains(r#"value="Grisu""#));
-    assert!(body.contains(r#"value="a@b.com""#));
     assert!(!body.contains("hunter2"), "a password must not be echoed into the page");
 }
 
@@ -240,7 +237,7 @@ async fn a_weak_password_is_accepted_and_works() {
         let (status, body, token) = site
             .post(
                 "/register",
-                &format!("username={user}&display=D&email=&password={weak}&confirm={weak}"),
+                &format!("username={user}&display=D&password={weak}&confirm={weak}"),
                 None,
             )
             .await;
@@ -267,7 +264,7 @@ async fn a_taken_username_is_refused() {
     let (status, body, _) = site
         .post(
             "/register",
-            "username=GRISU&display=Someone+Else&email=&password=another+long+password\
+            "username=GRISU&display=Someone+Else&password=another+long+password\
              &confirm=another+long+password",
             None,
         )
@@ -397,7 +394,7 @@ async fn a_link_code_cannot_be_reused_to_link_a_second_account() {
     let (_, _, second) = site
         .post(
             "/register",
-            "username=Other&display=Other&email=&password=another+long+password\
+            "username=Other&display=Other&password=another+long+password\
              &confirm=another+long+password",
             None,
         )
@@ -557,7 +554,7 @@ async fn a_profile_shows_who_is_playing_beside_the_player_while_they_do() {
     let (_, _, token) = site
         .post(
             "/register",
-            "username=Steve&display=Steve&email=&password=another+long+password\
+            "username=Steve&display=Steve&password=another+long+password\
              &confirm=another+long+password",
             None,
         )
@@ -594,7 +591,7 @@ async fn a_profile_shows_who_is_playing_beside_the_player_while_they_do() {
 impl Site {
     /// Registers somebody and returns their session.
     async fn registered(&self, handle: &str, display: &str) -> String {
-        let form = format!("username={handle}&display={display}&email={handle}%40example.com&password=pw&confirm=pw");
+        let form = format!("username={handle}&display={display}&password=pw&confirm=pw");
         self.post("/register", &form, None).await.2.expect("registering signs you in")
     }
 

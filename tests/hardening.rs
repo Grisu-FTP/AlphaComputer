@@ -42,7 +42,7 @@ fn server() -> (Rendezvous, Arc<Db>) {
 
 fn register(db: &Db, handle: &str) -> AccountId {
     let hash = password::hash(PASSWORD).unwrap();
-    db.register_account(&Handle::new(handle).unwrap(), handle, &hash, None).unwrap().id
+    db.register_account(&Handle::new(handle).unwrap(), handle, &hash).unwrap().id
 }
 
 struct Console {

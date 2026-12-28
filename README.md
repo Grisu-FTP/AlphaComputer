@@ -85,7 +85,7 @@ than papered over.
 
 ## Getting in, as a player
 
-1. **Register** on the website — username, password, and an optional email.
+1. **Register** on the website — username and password.
 2. On the console: **Multiplayer → Internet → Link this console**. It shows eight
    characters.
 3. Type them into **Settings → Link a console**.
