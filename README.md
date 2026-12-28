@@ -41,7 +41,7 @@ So identity is **staked, not proved**:
 ```
 first contact   claim 3ds:000123456789 + ed25519 key   ->  bound, owned
 every login     sign a server nonce                    ->  verified
-wrong key                                              ->  refused
+another key                                            ->  takes it over, unlinked
 ```
 
 Collisions are prevented by namespacing rather than by hoping:
@@ -79,9 +79,12 @@ namespace -- is filed under the port `other`, so neither is locked out.
 Display names follow one rule: **the friend-list name until you link the console
 to an account, the account name afterwards, everywhere at once.**
 
-The residual risk — squatting an identity whose owner has never connected — is
-real, bounded, and written down in [docs/identity.md](docs/identity.md) rather
-than papered over.
+**The residual risk: anyone who knows a console's friend code can take its
+identity over with a key of their own**, at any time, and the owner can take it
+back the same way. That is deliberate, because a console that lost its key has
+nothing else to show. What they get is the bare console, with its hours and the
+saves it left in other people's worlds: the link to an account is cut, so never
+the account, its name or its friends. The argument is in [docs/identity.md](docs/identity.md).
 
 ## Getting in, as a player
 
@@ -162,7 +165,8 @@ playing what, and the requests waiting. Only friends see that you are online.
 A **singleplayer** world can report that it is being played as well. That is
 optional, counts the hours, and says nothing about the world.
 
-The server's half of this is done and tested. No console sends it yet.
+The server's half of this is done and tested. The ports have the other half, which
+has not been seen on a console yet.
 
 ## Documentation
 
@@ -177,13 +181,12 @@ The server's half of this is done and tested. No console sends it yet.
 
 ## State
 
-**310 tests pass. Nothing has run against a real console.** Every claim here about
+**316 tests pass. Nothing has run against a real console.** Every claim here about
 the 3DS and the Wii U is read off devkitPro headers on the development machine
 (libctru and wut) and cited where it is made. The client half is 3DAlpha's, and
 has run against this server from that repository's host harness -- sessions, the
-relay and world sharing -- but not yet from a console. **AlphaU does not exist
-yet**; what is here is the namespace, the identity form, the per-platform
-counters and the wire vectors it will be checked against.
+relay and world sharing -- but not yet from a console. The other ports share that
+client through AlphaCore, and are checked against the same wire vectors.
 
 The number worth watching once one does is the direct-connection percentage on the
 front page. If it is high, the punch strategy works and the relay is nearly free.
@@ -191,6 +194,5 @@ If it is low, the relay is quietly paying for everything.
 
 ## Licence
 
-**Not yet chosen.** `Cargo.toml` carries `publish = false` and the `PKGBUILD` says
-`custom` until it is. A network server that people connect to is exactly the case
-AGPL was written for, if that matters to you.
+AlphaComputer is free software under the **GNU General Public License, version 3
+or later** — see [LICENSE](LICENSE).

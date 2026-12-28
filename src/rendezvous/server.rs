@@ -24,7 +24,7 @@ use crate::relay::{self, Relay, RelayError};
 use crate::rendezvous::desktop::{Checked, DesktopLogins, PasswordLogin, NOT_FOR_US};
 use crate::rendezvous::peers::Peers;
 use crate::rendezvous::punch::{candidates_for, Attempt, PunchState, Side, PUNCH_WINDOW};
-use crate::throttle::Allowances;
+use crate::throttle::{Allowances, TOO_MANY_WRONG_CODES, WRONG_CODES_PER_ADDRESS};
 use crate::web::linkcode;
 use crate::wire::msg::{
     friends_state, Activity, Beside, ClientMsg, FriendInfo, ServerMsg, Standing, WorldKind,
@@ -61,6 +61,14 @@ const LOGINS_PER_ADDRESS: (u32, Duration) = (64, Duration::from_secs(2));
 /// keepalive is: enough at once for every part of a full list, then one a
 /// second, where a console wants one every ten or more.
 const FRIENDS_PER_LOGIN: (u32, Duration) = (30, Duration::from_secs(1));
+
+/// Joins by one console, and worlds opened by one. **Each is written to the
+/// database with the control plane locked, and a join sends its host several
+/// times what was asked with**, so a login must not be worth a flood of either.
+/// Out of them a console is not answered, as if the datagram was lost: a refusal
+/// would end a join whose answer is on its way.
+const JOINS_PER_LOGIN: (u32, Duration) = (20, Duration::from_secs(2));
+const HOSTS_PER_LOGIN: (u32, Duration) = (20, Duration::from_secs(2));
 
 /// What a token this server does not know is told, and one that is known but
 /// came from somewhere its console has not logged in. **No longer than the
@@ -189,6 +197,11 @@ fn unproven(asked: usize, mut replies: Vec<Outgoing>) -> Vec<Outgoing> {
     const HEADER: usize = MAGIC.len() + 3;
     const SHORTEST: usize = 12;
     replies.retain_mut(|out| {
+        // An IPv6 address makes it longer than the shortest `Hello`, which no
+        // console sends: their identities are written out in full.
+        if matches!(out.msg, ServerMsg::Challenge { .. }) {
+            return out.msg.encode().is_ok_and(|bytes| bytes.len() <= asked);
+        }
         let (ServerMsg::Error { reason } | ServerMsg::AuthFail { reason }) = &mut out.msg else {
             return true;
         };
@@ -226,6 +239,9 @@ pub struct Rendezvous {
     peers: Peers,
     logins: Allowances<IpAddr>,
     friend_asks: Allowances<PlatformId>,
+    joins: Allowances<PlatformId>,
+    hosts: Allowances<PlatformId>,
+    wrong_codes: Allowances<IpAddr>,
     desktop: Arc<DesktopLogins>,
     challenges: Challenges,
     /// Keyed by the session **and the guest**: two may be trying the same host
@@ -255,6 +271,9 @@ impl Rendezvous {
             peers: Peers::default(),
             logins: Allowances::new(LOGINS_PER_ADDRESS.0, LOGINS_PER_ADDRESS.1),
             friend_asks: Allowances::new(FRIENDS_PER_LOGIN.0, FRIENDS_PER_LOGIN.1),
+            joins: Allowances::new(JOINS_PER_LOGIN.0, JOINS_PER_LOGIN.1),
+            hosts: Allowances::new(HOSTS_PER_LOGIN.0, HOSTS_PER_LOGIN.1),
+            wrong_codes: Allowances::new(WRONG_CODES_PER_ADDRESS.0, WRONG_CODES_PER_ADDRESS.1),
             desktop: Arc::new(DesktopLogins::new(secret)),
             challenges: Challenges::default(),
             attempts: HashMap::new(),
@@ -1049,6 +1068,9 @@ impl Rendezvous {
             Ok(id) => id,
             Err(out) => return out,
         };
+        if !self.hosts.spend(identity.clone(), now) {
+            return Vec::new();
+        }
         let (host_name, version) = self
             .peer(token)
             .map(|p| (p.display_name.clone(), p.version.clone()))
@@ -1137,8 +1159,23 @@ impl Rendezvous {
             Ok(id) => id,
             Err(out) => return out,
         };
+        if !self.joins.spend(joiner.clone(), now) {
+            return Vec::new();
+        }
+        let network = network_of(from.ip());
+        // **Before the code is looked at**, or a guess that is right would still
+        // be told apart from the others.
+        if join_code.is_some() && !self.wrong_codes.has(&network, now) {
+            return Self::error(from, TOO_MANY_WRONG_CODES);
+        }
         let target = match join_code {
-            Some(code) => self.directory.by_code(code).map(|s| s.id),
+            Some(code) => {
+                let found = self.directory.by_code(code).map(|s| s.id);
+                if found.is_none() {
+                    self.wrong_codes.spend(network, now);
+                }
+                found
+            }
             None => Some(session_id),
         };
         let Some(target) = target else {
@@ -1599,6 +1636,9 @@ impl Rendezvous {
         self.challenges.sweep(now);
         self.logins.sweep(now);
         self.friend_asks.sweep(now);
+        self.joins.sweep(now);
+        self.hosts.sweep(now);
+        self.wrong_codes.sweep(now);
         self.desktop.sweep(now);
         self.directory.sweep(now);
         self.relay.sweep(now);

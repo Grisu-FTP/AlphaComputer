@@ -163,6 +163,10 @@ sqlite3 alphacomputer.db "SELECT platform_id, account_id, datetime(claimed_at, '
 in its free space. Backups made before it still hold them: delete those once the
 upgrade has settled.
 
+**Migration 13 signs every browser out once**: sessions are stored as hashes from
+then on, and the old ones cannot be converted. Backups made before it hold cookies
+that work on a server restored from them.
+
 **Never edit a migration that has shipped.** Add another. `CREATE TABLE IF NOT
 EXISTS` is not a migration and will silently skip a table that already exists.
 

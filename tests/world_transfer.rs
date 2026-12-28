@@ -424,6 +424,27 @@ async fn downloads_by_one_address_are_capped_over_every_world() {
 
 /// The transfer port's version of the control port's rule: a scanner gets a
 /// closed connection, not a word.
+/// A code is all that keeps a stranger out of a shared world.
+#[tokio::test]
+async fn transfer_codes_cannot_be_guessed_at_speed() {
+    let h = Harness::new(limits()).await;
+    let token = h.log_in(1);
+    let (_up, code) = start_upload(&h, token).await;
+    let mut looked_up = 0;
+    for _ in 0..60 {
+        let mut guess = h.open(Request::Download { token, code: "000000".into() }).await;
+        looked_up += usize::from(guess.expect_error().await.contains("no world"));
+    }
+    assert!((10..50).contains(&looked_up), "{looked_up}");
+    let mut right = h.open(Request::Download { token, code: code.clone() }).await;
+    assert!(right.expect_error().await.contains("too many wrong codes"), "nor is a right one told apart");
+
+    let (here, elsewhere) = ("127.0.0.1".parse().unwrap(), "198.51.100.9".parse().unwrap());
+    let now = Instant::now();
+    assert!(h.service.store.look_up(elsewhere, &code, now).is_ok(), "another address is not held to it");
+    assert!(h.service.store.look_up(here, &code, now + Duration::from_secs(10)).is_ok());
+}
+
 #[tokio::test]
 async fn nothing_without_the_magic_gets_a_reply() {
     let h = Harness::new(limits()).await;

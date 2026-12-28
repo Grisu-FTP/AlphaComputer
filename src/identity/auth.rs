@@ -8,12 +8,14 @@
 //! are gone. There is no attestation to be had.
 //!
 //! So identity is not *proved*, it is *staked*. The first console to present a
-//! platform ID binds an Ed25519 public key to it and owns it from then on.
-//! Every later login is a signature over a server-chosen nonce, which is
-//! unforgeable by anyone without the private key. The residual risk is exactly
-//! one thing and it is worth naming: **someone can squat an ID whose real owner
-//! has never connected.** That is a race, not a break, and it is recoverable
-//! only out of band -- see `docs/identity.md`.
+//! platform ID binds an Ed25519 public key to it, and every later login is a
+//! signature over a server-chosen nonce.
+//!
+//! **A bound key can be replaced, by anyone who knows the ID.** What is here
+//! refuses a key that is not the bound one; the server then lets the new key
+//! take the ID over (`Db::rebind_key`), because a console that lost its key has
+//! nothing else to show. The account link is cut when that happens, so an
+//! account is never what is taken. `docs/identity.md` argues it.
 
 use std::time::{Duration, SystemTime};
 

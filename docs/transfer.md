@@ -171,7 +171,9 @@ An upload that is not finished does not linger -- nobody is left to finish it.
 
 **A download that already started on a complete world may finish** after the
 share ends. It holds the file open; new downloads are refused. So a guest near
-the end of a world is not cut off because the host closed their 3DS.
+the end of a world is not cut off because the host closed their 3DS. **The file is
+on the disk until then**, so it still counts against `max_transfers` and, for the
+address it was uploaded from, `max_transfers_per_address`.
 
 ## Limits
 
@@ -193,7 +195,8 @@ so ones that say nothing must not use up the room of ones that have logged in.
 address holds the most: a console says what it wants at once, so what has waited
 is not one.
 Those get `max_transfers × (max_downloads_per_transfer + 1)`. A download whose
-console stops reading for 30 s is dropped.
+console stops reading for 30 s is dropped, and so is one that takes less than 1 MiB
+in 2 minutes of being sent to; waiting for a slow upload does not count.
 
 **An upload must bring 1 MiB every 2 minutes** (some 9 KB/s) or it is ended, so a
 byte now and then does not hold a share. A world that is all here within the first
@@ -202,8 +205,9 @@ byte now and then does not hold a share. A world that is all here within the fir
 ## What is not defended
 
 - **Codes are unlisted, not secret**, the same as a locked session's join code.
-  31⁶ is about 887 million, and there is no throttle on wrong guesses. Anyone
-  logged in who guesses a live code gets that world.
+  31⁶ is about 887 million, and wrong ones are counted by address: 30, then one
+  every 5 s, and until then every code from there is refused. Anyone logged in who
+  guesses a live code still gets that world.
 - **Shares can still be held by enough addresses.** Downloading a world keeps it
   up, and nothing says whose download it is, so `max_transfers /
   max_transfers_per_address` addresses -- 8 by default -- can hold every share by

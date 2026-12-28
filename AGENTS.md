@@ -77,7 +77,7 @@ sent back out, deleted. Never decompress, parse or validate one here.
 ## Tests
 
 ```sh
-cargo test              # 310, all of them fast
+cargo test              # 316, all of them fast
 cargo clippy --all-targets
 ```
 
@@ -97,9 +97,10 @@ Name a test after the property it defends, not the function it calls —
 
 - NAT-PMP/PCP on the console side — belongs in the 3DAlpha repo; the gateway
   address is already available there via `NETOPT_ROUTING_TABLE`.
-- **AlphaU itself.** What is here is the `wiiu:` namespace, the platform labels,
-  the per-platform counters and the `kAcHelloWiiU`/`kAcHelloWiiULocal` vectors.
-  The console half does not exist. Two things about that namespace are
+- **AlphaU on hardware.** What is here is the `wiiu:` namespace, the platform
+  labels, the per-platform counters and the `kAcHelloWiiU`/`kAcHelloWiiULocal`
+  vectors. The console half is in `../AlphaU` and has not reached this server
+  from a console. Two things about that namespace are
   load-bearing and derived from wut rather than from memory, both written up in
   docs/identity.md: **an id is one user, not one console** (a per-console
   identity would lock the second person on a shared Wii U out of linking it),
@@ -127,8 +128,6 @@ Name a test after the property it defends, not the function it calls —
 - **A console is not told that its shared world was given up** for want of
   downloads (`max_transfer_idle_minutes`): it goes on showing the code. Saying so
   on its share screen belongs in AlphaCore.
-- **No throttle on wrong transfer codes**, as with join codes. Written down in
-  docs/transfer.md.
 - **One relay allocation per session.** `Relay::allocate` keys them by session
   id, so the server refuses a second guest that needs one while the first is
   using it; lifting the limit means keying allocations by pair.

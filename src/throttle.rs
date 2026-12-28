@@ -4,6 +4,13 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
+/// Join codes that led nowhere from one address, and transfer codes, each
+/// counted by itself. A code is all that keeps a stranger out of a locked world
+/// or a shared one, and six characters can be guessed at the speed of a network.
+/// Room for a household that mistypes and resends.
+pub const WRONG_CODES_PER_ADDRESS: (u32, Duration) = (30, Duration::from_secs(5));
+pub const TOO_MANY_WRONG_CODES: &str = "too many wrong codes from your network; wait a minute";
+
 /// One allowance per key, all of the same size.
 ///
 /// What is kept for a key is only the moment its allowance is whole again, and

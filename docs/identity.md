@@ -33,12 +33,14 @@ Identity is not proved, it is **staked**.
 first contact     claim 3ds:000123456789 + ed25519 public key  ->  bound, owned
 every login       server: 32-byte nonce
                   console: sign(domain || identity || nonce)   ->  verified
-key does not match the bound one                               ->  refused
+another key, signing the same way                              ->  takes the identity
+                                                                   over, off its account
 ```
 
 The signature is unforgeable without the private key, which never leaves the SD
-card. So after first contact, impersonation is a cryptographic problem rather
-than a social one.
+card. **What it protects is the account, not the identity**: nobody can log in as
+a linked console and stay linked without its key, but a new key can take the bare
+identity over, for the reasons in the next section.
 
 Two details that are load-bearing:
 
@@ -51,13 +53,13 @@ Two details that are load-bearing:
 
 ## The residual risk, stated plainly
 
-**Someone can squat an identity whose real owner has never connected.** That is a
-race, not a break. It is the entire cost of having no attestation, and it is
-worth naming rather than papering over:
+**Anyone who knows a friend code can take that identity**, whether or not its
+owner has ever connected. It is the entire cost of having no attestation, and it
+is worth naming rather than papering over:
 
-- It requires knowing the target's friend code *and* getting there first.
-- It is detectable: the real owner is refused with "already bound to a different
-  key", which is logged at `warn`.
+- It requires knowing the target's friend code, and nothing else.
+- It is detectable: every rebind is logged at `warn`, the console that lost the
+  identity finds its login gone, and the fingerprint on the website changes.
 - Recovery is **by the console itself, with no ownership proof.** A console
   that lost its key (a reinstalled system, a wiped SD card) logs in with a new
   one; the new key signs the nonce, replaces the old (`Db::rebind_key`), every
@@ -385,6 +387,9 @@ re-reads the console's *current* account rather than trusting the one frozen in
 the session row, so **linking a console upgrades a browser session that is
 already open**, with no re-login — tested. **Unlinking one ends the sessions it
 opened**: a console is unlinked before it is sold.
+
+**The database holds a SHA-256 of the cookie, never the cookie**, so a copy of the
+file signs nobody in.
 
 **A form is only taken from our own pages** (`only_from_our_own_pages`), by the
 `Sec-Fetch-Site` or `Origin` a browser sends. `SameSite=Lax` does not cover the

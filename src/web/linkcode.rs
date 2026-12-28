@@ -13,6 +13,7 @@
 use anyhow::{Context, Result};
 use rand::Rng;
 use rusqlite::{params, OptionalExtension};
+use sha2::{Digest, Sha256};
 
 use crate::db::{now_unix, Db};
 use crate::identity::account::AccountId;
@@ -170,6 +171,13 @@ fn new_token() -> String {
     hex::encode(bytes)
 }
 
+/// What the database holds in place of a session's token. **A copy of the file
+/// must not sign anybody in**, and a backup is one. The token is 32 random bytes,
+/// so there is nothing to guess and no salt or slow hash is needed.
+fn hash_of(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
 /// Starts a browser session for an account that has just signed in with a
 /// password, or just registered. No console is attached.
 pub fn open_account_session(db: &Db, account: AccountId) -> Result<String> {
@@ -177,9 +185,9 @@ pub fn open_account_session(db: &Db, account: AccountId) -> Result<String> {
     let token = new_token();
     db.raw(|conn| {
         conn.execute(
-            "INSERT INTO web_session (token, account_id, created_at, expires_at)
+            "INSERT INTO web_session (token_hash, account_id, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4)",
-            params![token, account.0, now, now + SESSION_TTL_SECONDS],
+            params![hash_of(&token), account.0, now, now + SESSION_TTL_SECONDS],
         )?;
         Ok(())
     })?;
@@ -201,10 +209,10 @@ pub fn open_console_session(db: &Db, identity: &PlatformId) -> Result<String> {
             |row| row.get(0),
         )?;
         conn.execute(
-            "INSERT INTO web_session (token, account_id, platform, platform_id, created_at, expires_at)
+            "INSERT INTO web_session (token_hash, account_id, platform, platform_id, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                token,
+                hash_of(&token),
                 account,
                 identity.platform().tag(),
                 identity.id(),
@@ -229,8 +237,8 @@ pub fn whoami(db: &Db, token: &str) -> Result<Option<Viewer>> {
         let row: Option<(Option<i64>, Option<String>, Option<String>)> = conn
             .query_row(
                 "SELECT account_id, platform, platform_id FROM web_session
-                 WHERE token = ?1 AND expires_at >= ?2",
-                params![token, now],
+                 WHERE token_hash = ?1 AND expires_at >= ?2",
+                params![hash_of(token), now],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
@@ -264,11 +272,11 @@ pub fn end_other_sessions(db: &Db, account: AccountId, keep: &str) -> Result<()>
     db.raw(|conn| {
         conn.execute(
             "DELETE FROM web_session
-             WHERE token != ?2
+             WHERE token_hash != ?2
                AND (account_id = ?1
                     OR (platform, platform_id) IN
                        (SELECT platform, platform_id FROM identity WHERE account_id = ?1))",
-            params![account.0, keep],
+            params![account.0, hash_of(keep)],
         )?;
         Ok(())
     })
@@ -276,7 +284,7 @@ pub fn end_other_sessions(db: &Db, account: AccountId, keep: &str) -> Result<()>
 
 pub fn end_web_session(db: &Db, token: &str) -> Result<()> {
     db.raw(|conn| {
-        conn.execute("DELETE FROM web_session WHERE token = ?1", params![token])?;
+        conn.execute("DELETE FROM web_session WHERE token_hash = ?1", params![hash_of(token)])?;
         Ok(())
     })
 }
@@ -458,5 +466,17 @@ mod tests {
                 assert!(!matches!(c, 'O' | '0' | 'I' | '1' | 'U'), "confusable in {code}");
             }
         }
+    }
+
+    #[test]
+    fn a_copy_of_the_database_signs_nobody_in() {
+        let (db, id) = setup();
+        let token = open_console_session(&db, &id).unwrap();
+        let stored: String = db
+            .raw(|conn| Ok(conn.query_row("SELECT token_hash FROM web_session", [], |r| r.get(0))?))
+            .unwrap();
+        assert_ne!(stored, token);
+        assert_eq!(whoami(&db, &stored).unwrap(), None);
+        assert!(whoami(&db, &token).unwrap().is_some());
     }
 }

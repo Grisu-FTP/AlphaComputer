@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Matchmaking, identity and NAT traversal for the Minecraft ports. It does not simulate a world."
+license = "GPL-3.0-or-later"
 publish = false
 repository = "https://github.com/Grisu-FTP/AlphaComputer"
 
@@ -37,3 +38,6 @@ tower = { version = "0.5.3", features = ["util"] }
 lto = true
 codegen-units = 1
 strip = true
+# A panic under one of the locks leaves it unusable and the process running, which
+# systemd takes for a server that is well. Ended, it is started again.
+panic = "abort"

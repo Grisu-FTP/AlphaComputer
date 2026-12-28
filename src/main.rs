@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
+use tokio::signal::unix::{signal, SignalKind};
 
 use alphacomputer::config::Config;
 use alphacomputer::db::Db;
@@ -144,7 +145,13 @@ async fn main() -> Result<()> {
         }
     });
 
-    tokio::signal::ctrl_c().await.ok();
+    // **`systemctl stop` sends SIGTERM and a terminal sends SIGINT.** Unhandled,
+    // either one kills the process before the flush below.
+    let mut terminate = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
     tracing::info!("shutting down");
     // Before the tasks go, so the seconds consoles are part-way through are
     // written rather than lost with the peers holding them.

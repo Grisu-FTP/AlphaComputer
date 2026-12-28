@@ -434,6 +434,12 @@ Join codes are six characters from `ABCDEFGHJKLMNPQRSTVWXYZ23456789` — no `O`/
 `I`/`1` or `U`, which reads as `V` in the game's font. Lookup is case-insensitive
 and ignores separators, because a person types it.
 
+**Joining and hosting are limited**: 20 `JoinRequest`s and 20 `HostSession`s from
+one login at once, then one of each every 2 s. Past that there is no answer, as if
+the datagram was lost, and the console's resend gets one. Join codes that lead
+nowhere are counted by address: 30, then one every 5 s, and until then every code
+from there is refused with an `Error`, right ones included.
+
 ## Website link
 
 ```

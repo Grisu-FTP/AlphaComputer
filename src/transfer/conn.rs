@@ -12,7 +12,7 @@ use tokio::sync::{oneshot, Semaphore};
 use tokio::time::timeout;
 
 use super::frame::{self, kind, FrameError, Request, DOWNLOAD_CHUNK, MAGIC, MAX_FRAME, TRANSFER_PROTOCOL};
-use super::store::{Store, Transfer};
+use super::store::{Store, Transfer, NOT_FOUND};
 use crate::db::{Db, StatColumn};
 use crate::identity::platform_id::PlatformId;
 use crate::net::network_of;
@@ -35,9 +35,18 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const UPLOAD_STEP: Duration = Duration::from_secs(2 * 60);
 pub const UPLOAD_MIN_BYTES: u64 = 1 << 20;
 
-/// A download whose console will not take a frame for this long is dropped,
-/// so a stalled reader does not hold a slot forever.
+/// A console that will not take a frame for this long is dropped, so a stalled
+/// reader does not hold a slot forever. **Every frame, not only the large ones**:
+/// see [`send`].
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a download must take while it is being sent to, or it is ended: the
+/// same as an upload must bring. **Every download by itself, and after its share
+/// has ended too**, which is when it is all that keeps the file on the disk.
+/// Only time spent sending counts, or one that follows a slow upload would
+/// answer for the uploader.
+pub const DOWNLOAD_STEP: Duration = UPLOAD_STEP;
+pub const DOWNLOAD_MIN_BYTES: u64 = UPLOAD_MIN_BYTES;
 
 pub struct Service {
     pub store: Store,
@@ -76,6 +85,7 @@ impl Service {
         }
         self.store.sweep_lingering(now);
         self.store.sweep_idle(now);
+        self.store.sweep_wrong_codes(now);
     }
 }
 
@@ -214,7 +224,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         Request::Download { code, .. } => download(&mut stream, service, from, &code, &mut buf).await,
         Request::Stop { .. } => {
             service.store.end_owned_by(&token, "its owner stopped sharing it");
-            frame::write_frame(&mut stream, kind::STOPPED, &[]).await?;
+            send(&mut stream, kind::STOPPED, &[]).await?;
             Ok(())
         }
     }
@@ -263,8 +273,22 @@ async fn open<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Some((request, token, identity)))
 }
 
+/// The only way a frame leaves here. A frame of a few bytes waits as long as a
+/// large one does when the frames before it filled the socket's buffer, so a
+/// reader that stops just short of the end would otherwise never be let go.
+async fn send<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    kind: u8,
+    payload: &[u8],
+) -> Result<(), FrameError> {
+    match timeout(WRITE_TIMEOUT, frame::write_frame(stream, kind, payload)).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(FrameError::Io(std::io::ErrorKind::TimedOut.into())),
+    }
+}
+
 async fn refuse<S: AsyncWrite + Unpin>(stream: &mut S, reason: &str) -> Result<(), FrameError> {
-    frame::write_frame(stream, kind::ERROR, &frame::string_payload(reason, frame::MAX_REASON))
+    send(stream, kind::ERROR, &frame::string_payload(reason, frame::MAX_REASON))
         .await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -296,7 +320,7 @@ async fn upload<S: AsyncRead + AsyncWrite + Unpin>(
 
     // The code goes out before the first byte comes in: the console shows it
     // while it is still compressing.
-    let sent = frame::write_frame(
+    let sent = send(
         stream,
         kind::CODE,
         &frame::string_payload(&transfer.code, frame::MAX_CODE),
@@ -304,14 +328,14 @@ async fn upload<S: AsyncRead + AsyncWrite + Unpin>(
     .await;
     if let Err(e) = sent {
         service.store.end(&transfer, "the upload was interrupted");
-        return Err(e.into());
+        return Err(e);
     }
 
     match receive(stream, &transfer, file, service.store.limits().max_bytes, buf).await {
         Ok(total) => {
             transfer.complete();
             tracing::info!(code = %transfer.code, bytes = total, "a shared world is complete");
-            frame::write_frame(stream, kind::STORED, &frame::u64_payload(total)).await?;
+            send(stream, kind::STORED, &frame::u64_payload(total)).await?;
             Ok(())
         }
         Err(reason) => {
@@ -390,9 +414,9 @@ async fn download<S: AsyncRead + AsyncWrite + Unpin>(
     code: &str,
     buf: &mut [u8],
 ) -> Result<(), FrameError> {
-    const NOT_FOUND: &str = "no world is being shared with that code";
-    let Some(transfer) = service.store.find(code) else {
-        return refuse(stream, NOT_FOUND).await;
+    let transfer = match service.store.look_up(from, code, Instant::now()) {
+        Ok(transfer) => transfer,
+        Err(reason) => return refuse(stream, reason).await,
     };
     let Some(_place) = service.store.download_from(from) else {
         return refuse(stream, "too many downloads are running from your network").await;
@@ -406,7 +430,7 @@ async fn download<S: AsyncRead + AsyncWrite + Unpin>(
     let Ok(mut file) = tokio::fs::File::open(&transfer.path).await else {
         return refuse(stream, NOT_FOUND).await;
     };
-    frame::write_frame(
+    send(
         stream,
         kind::FOUND,
         &frame::string_payload(&transfer.world_name, frame::MAX_WORLD_NAME),
@@ -415,21 +439,27 @@ async fn download<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut progress = transfer.subscribe();
     let mut sent = 0u64;
+    let mut step = (Duration::ZERO, 0u64);
     loop {
         let now = progress.borrow_and_update().clone();
         if sent < now.written {
             let n = (now.written - sent).min(DOWNLOAD_CHUNK as u64) as usize;
             file.read_exact(&mut buf[..n]).await?;
-            match timeout(WRITE_TIMEOUT, frame::write_frame(stream, kind::DATA, &buf[..n])).await {
-                Ok(result) => result?,
-                Err(_) => return Ok(()),
-            }
+            let began = tokio::time::Instant::now();
+            send(stream, kind::DATA, &buf[..n]).await?;
             sent += n as u64;
             transfer.record_sent(Instant::now(), n as u64);
+            step = (step.0 + began.elapsed(), step.1 + n as u64);
+            if step.0 >= DOWNLOAD_STEP {
+                if step.1 < DOWNLOAD_MIN_BYTES {
+                    return refuse(stream, "the download was too slow").await;
+                }
+                step = (Duration::ZERO, 0);
+            }
             continue;
         }
         if now.complete {
-            frame::write_frame(stream, kind::END, &frame::u64_payload(sent)).await?;
+            send(stream, kind::END, &frame::u64_payload(sent)).await?;
             transfer.used(Instant::now());
             let _ = service.db.bump_stat(&transfer.owner, StatColumn::WorldsSent, 1);
             return Ok(());
@@ -528,5 +558,110 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_small_world_is_not_held_to_a_rate() {
         assert_eq!(upload_at(100, Duration::from_secs(10), 11).await, Ok(1100));
+    }
+
+    /// Downloads 4 MiB of a share that was stopped, a frame every `every`, on a
+    /// clock that skips the wait. Whether it got to the end.
+    async fn download_at(every: Duration) -> bool {
+        let mut n = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut n);
+        let dir = std::env::temp_dir().join(format!("ac-conn-{}", hex::encode(n)));
+        let limits = Limits {
+            max_transfers: 1,
+            max_bytes: 4 << 20,
+            max_downloads: 1,
+            max_per_address: 1,
+            max_downloads_per_address: 1,
+            max_idle: None,
+        };
+        let db = Arc::new(Db::in_memory().unwrap());
+        let service = Service {
+            store: Store::open(&dir, limits).unwrap(),
+            rendezvous: Arc::new(Mutex::new(Rendezvous::new(Arc::clone(&db), 1, 1, false, None))),
+            db,
+        };
+        let owner = PlatformId::new(Platform::Pc, "grisu").unwrap();
+        let transfer = service.store.begin([1; TOKEN_LEN], owner.clone(), ip(1), "W").unwrap();
+        std::fs::write(&transfer.path, vec![7u8; 4 << 20]).unwrap();
+        transfer.advance(4 << 20);
+        transfer.complete();
+
+        let (mut console, mut server) = tokio::io::duplex(DOWNLOAD_CHUNK);
+        let mut out = vec![0u8; MAX_FRAME];
+        let running = async {
+            let _ = download(&mut server, &service, ip(2), &transfer.code, &mut out).await;
+            drop(server);
+        };
+        let reading = async {
+            let mut buf = vec![0u8; MAX_FRAME];
+            frame::read_frame(&mut console, &mut buf).await.unwrap();
+            assert!(service.store.end_owned_by(&[1; TOKEN_LEN], "stopped"));
+            let again = service.store.begin([2; TOKEN_LEN], owner.clone(), ip(3), "W");
+            assert!(again.is_err(), "the world is still on the disk");
+            loop {
+                tokio::time::sleep(every).await;
+                match frame::read_frame(&mut console, &mut buf).await {
+                    Ok((kind::DATA, _)) => {}
+                    Ok((kind, _)) => return kind == kind::END,
+                    Err(_) => return false,
+                }
+            }
+        };
+        let ((), whole) = tokio::join!(running, reading);
+        assert!(service.store.begin([2; TOKEN_LEN], owner, ip(3), "W").is_ok(), "and now it is not");
+        let _ = std::fs::remove_dir_all(&dir);
+        whole
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_cannot_keep_a_deleted_world_on_the_disk_with_a_frame_now_and_then() {
+        assert!(!download_at(Duration::from_secs(4)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_console_still_gets_the_whole_world() {
+        // 16 KB/s.
+        assert!(download_at(Duration::from_secs(1)).await);
+    }
+
+    /// The world's last bytes fill the buffer to the brim, so it is the few
+    /// bytes after them that have nowhere to go.
+    #[tokio::test(start_paused = true)]
+    async fn a_console_that_stops_reading_just_before_the_end_gives_its_slot_back() {
+        let mut n = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut n);
+        let dir = std::env::temp_dir().join(format!("ac-conn-{}", hex::encode(n)));
+        let limits = Limits {
+            max_transfers: 1,
+            max_bytes: 1 << 20,
+            max_downloads: 1,
+            max_per_address: 1,
+            max_downloads_per_address: 1,
+            max_idle: None,
+        };
+        let db = Arc::new(Db::in_memory().unwrap());
+        let service = Service {
+            store: Store::open(&dir, limits).unwrap(),
+            rendezvous: Arc::new(Mutex::new(Rendezvous::new(Arc::clone(&db), 1, 1, false, None))),
+            db,
+        };
+        let owner = PlatformId::new(Platform::Pc, "grisu").unwrap();
+        let transfer = service.store.begin([1; TOKEN_LEN], owner, ip(1), "W").unwrap();
+        let world = [7u8; 100];
+        std::fs::write(&transfer.path, world).unwrap();
+        transfer.advance(world.len() as u64);
+        transfer.complete();
+
+        const FRAME_HEAD: usize = 5;
+        let found = frame::string_payload("W", frame::MAX_WORLD_NAME).len();
+        let brim = FRAME_HEAD + found + FRAME_HEAD + world.len();
+        let (_console, mut server) = tokio::io::duplex(brim);
+        let mut buf = vec![0u8; MAX_FRAME];
+        let running = download(&mut server, &service, ip(2), &transfer.code, &mut buf);
+        let ended = timeout(WRITE_TIMEOUT * 2, running).await.expect("it is let go");
+        assert!(ended.is_err(), "and not counted as a download");
+        assert_eq!(transfer.downloads(), 0);
+        assert!(service.store.download_from(ip(2)).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

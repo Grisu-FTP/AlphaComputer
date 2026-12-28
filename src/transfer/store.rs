@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -18,9 +18,12 @@ use tokio::sync::watch;
 use crate::directory::CODE_ALPHABET;
 use crate::identity::platform_id::PlatformId;
 use crate::net::network_of;
+use crate::throttle::{Allowances, TOO_MANY_WRONG_CODES, WRONG_CODES_PER_ADDRESS};
 use crate::wire::msg::TOKEN_LEN;
 
 pub const CODE_LEN: usize = 6;
+
+pub const NOT_FOUND: &str = "no world is being shared with that code";
 
 /// Every file this module writes is named `<32 hex>.acwt`. Startup deletes
 /// those and only those, so a `transfer_dir` pointed at the wrong directory
@@ -226,11 +229,39 @@ impl Drop for AddressSlot {
     }
 }
 
+/// The shares there are, and the ones that ended.
+#[derive(Default)]
+struct Shares {
+    by_code: HashMap<String, Arc<Transfer>>,
+    /// **A file is on the disk for as long as somebody has it open**, deleted or
+    /// not, so a download that finishes a world after its share ended still
+    /// takes that world's place. Otherwise sharing, downloading slowly and
+    /// stopping, over and over, would fill the disk past every limit.
+    ended: Vec<Weak<Transfer>>,
+}
+
+impl Shares {
+    /// The only way a share leaves `by_code`.
+    fn remove(&mut self, code: &str) -> Option<Arc<Transfer>> {
+        let transfer = self.by_code.remove(code)?;
+        self.ended.push(Arc::downgrade(&transfer));
+        Some(transfer)
+    }
+
+    /// Where each world on the disk came from.
+    fn sources(&mut self) -> Vec<IpAddr> {
+        self.ended.retain(|t| t.strong_count() > 0);
+        let held = self.ended.iter().filter_map(Weak::upgrade).filter(|t| t.downloads() > 0);
+        self.by_code.values().cloned().chain(held).map(|t| t.source).collect()
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     limits: Limits,
     downloading: Downloading,
-    by_code: Mutex<HashMap<String, Arc<Transfer>>>,
+    shares: Mutex<Shares>,
+    wrong_codes: Mutex<Allowances<IpAddr>>,
 }
 
 impl Store {
@@ -253,7 +284,14 @@ impl Store {
         if cleared > 0 {
             tracing::info!(cleared, "cleared shared worlds left by the last run");
         }
-        Ok(Self { dir, limits, downloading: Arc::default(), by_code: Mutex::new(HashMap::new()) })
+        let (burst, every) = WRONG_CODES_PER_ADDRESS;
+        Ok(Self {
+            dir,
+            limits,
+            downloading: Arc::default(),
+            shares: Mutex::default(),
+            wrong_codes: Mutex::new(Allowances::new(burst, every)),
+        })
     }
 
     pub fn limits(&self) -> Limits {
@@ -261,15 +299,15 @@ impl Store {
     }
 
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().by_code.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Transfer>>> {
-        self.by_code.lock().expect("transfer store mutex poisoned")
+    fn lock(&self) -> std::sync::MutexGuard<'_, Shares> {
+        self.shares.lock().expect("transfer store mutex poisoned")
     }
 
     /// Opens a share with an empty file and a code. **One share per console**:
@@ -283,26 +321,28 @@ impl Store {
         world_name: &str,
     ) -> Result<Arc<Transfer>, String> {
         let source = network_of(source);
-        let mut map = self.lock();
-        let previous: Vec<String> = map
+        let mut shares = self.lock();
+        let previous: Vec<String> = shares
+            .by_code
             .values()
             .filter(|t| t.owner == owner)
             .map(|t| t.code.clone())
             .collect();
         for code in previous {
-            if let Some(t) = map.remove(&code) {
+            if let Some(t) = shares.remove(&code) {
                 finish_ending(&t, "its owner started sharing another world");
             }
         }
-        if map.len() >= self.limits.max_transfers {
+        let on_disk = shares.sources();
+        if on_disk.len() >= self.limits.max_transfers {
             return Err("this server is sharing as many worlds as it can; try again later".into());
         }
 
-        if map.values().filter(|t| t.source == source).count() >= self.limits.max_per_address {
+        if on_disk.iter().filter(|from| **from == source).count() >= self.limits.max_per_address {
             return Err("too many worlds are being shared from your network".into());
         }
 
-        let code = unique_code(&map);
+        let code = unique_code(&shares.by_code);
         let mut name = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut name);
         // Named by a random id, never by anything the console sent.
@@ -326,7 +366,7 @@ impl Store {
             last_used: Mutex::new(Instant::now()),
             delivered: Mutex::new(Vec::new()),
         });
-        map.insert(code, Arc::clone(&transfer));
+        shares.by_code.insert(code, Arc::clone(&transfer));
         Ok(transfer)
     }
 
@@ -344,6 +384,31 @@ impl Store {
         Some(AddressSlot { downloading: Arc::clone(&self.downloading), network })
     }
 
+    /// The share a console at `from` typed the code of, or what it is told.
+    ///
+    /// **An address with too many wrong ones is refused before the code is looked
+    /// at**, or a guess that is right would still be told apart from the others.
+    pub fn look_up(
+        &self,
+        from: IpAddr,
+        code: &str,
+        now: Instant,
+    ) -> Result<Arc<Transfer>, &'static str> {
+        let network = network_of(from);
+        let mut wrong = self.wrong_codes.lock().expect("transfer codes mutex poisoned");
+        if !wrong.has(&network, now) {
+            return Err(TOO_MANY_WRONG_CODES);
+        }
+        self.find(code).ok_or_else(|| {
+            wrong.spend(network, now);
+            NOT_FOUND
+        })
+    }
+
+    pub fn sweep_wrong_codes(&self, now: Instant) {
+        self.wrong_codes.lock().expect("transfer codes mutex poisoned").sweep(now);
+    }
+
     /// Case- and separator-insensitive, like a join code.
     pub fn find(&self, code: &str) -> Option<Arc<Transfer>> {
         let folded: String = code
@@ -351,15 +416,15 @@ impl Store {
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_ascii_uppercase();
-        self.lock().get(&folded).cloned()
+        self.lock().by_code.get(&folded).cloned()
     }
 
     /// Ends this share, if it is still the one under its code. Idempotent.
     pub fn end(&self, transfer: &Arc<Transfer>, reason: &str) {
         let removed = {
-            let mut map = self.lock();
-            match map.get(&transfer.code) {
-                Some(current) if Arc::ptr_eq(current, transfer) => map.remove(&transfer.code),
+            let mut shares = self.lock();
+            match shares.by_code.get(&transfer.code) {
+                Some(current) if Arc::ptr_eq(current, transfer) => shares.remove(&transfer.code),
                 _ => None,
             }
         };
@@ -374,13 +439,14 @@ impl Store {
     /// something.
     pub fn end_owned_by(&self, token: &[u8; TOKEN_LEN], reason: &str) -> bool {
         let ended: Vec<Arc<Transfer>> = {
-            let mut map = self.lock();
-            let codes: Vec<String> = map
+            let mut shares = self.lock();
+            let codes: Vec<String> = shares
+                .by_code
                 .values()
                 .filter(|t| &t.owner_token == token)
                 .map(|t| t.code.clone())
                 .collect();
-            codes.iter().filter_map(|c| map.remove(c)).collect()
+            codes.iter().filter_map(|c| shares.remove(c)).collect()
         };
         for t in &ended {
             finish_ending(t, reason);
@@ -393,6 +459,7 @@ impl Store {
     /// at once. A lingering share has no owner to wait for and is left out.
     pub fn owner_tokens(&self) -> Vec<[u8; TOKEN_LEN]> {
         self.lock()
+            .by_code
             .values()
             .filter(|t| !t.is_lingering())
             .map(|t| t.owner_token)
@@ -404,7 +471,7 @@ impl Store {
     /// an upload that is not finished has nobody left to finish it.
     pub fn owner_left(&self, token: &[u8; TOKEN_LEN], now: Instant) {
         let theirs: Vec<Arc<Transfer>> =
-            self.lock().values().filter(|t| &t.owner_token == token).cloned().collect();
+            self.lock().by_code.values().filter(|t| &t.owner_token == token).cloned().collect();
         for t in theirs {
             if t.progress().complete && t.downloads() > 0 {
                 *t.lingering_since.lock().expect("transfer mutex poisoned") = Some(now);
@@ -424,6 +491,7 @@ impl Store {
         };
         let finished: Vec<Arc<Transfer>> = self
             .lock()
+            .by_code
             .values()
             .filter(|t| t.progress().complete && !t.is_lingering())
             .cloned()
@@ -439,7 +507,7 @@ impl Store {
     /// downloads have fallen below the floor.
     pub fn sweep_lingering(&self, now: Instant) {
         let lingering: Vec<Arc<Transfer>> =
-            self.lock().values().filter(|t| t.is_lingering()).cloned().collect();
+            self.lock().by_code.values().filter(|t| t.is_lingering()).cloned().collect();
         for t in lingering {
             if t.downloads() == 0 {
                 self.end(&t, "its owner went offline and nobody is downloading it");

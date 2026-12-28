@@ -27,7 +27,7 @@ use alphacomputer::rendezvous::server::{
 use alphacomputer::web::linkcode;
 use alphacomputer::web::routes::{router, WebState};
 use alphacomputer::wire::msg::{ClientMsg, ServerMsg, TOKEN_LEN};
-use alphacomputer::wire::{MAGIC, PROTOCOL};
+use alphacomputer::wire::{MAGIC, OLDEST_PROTOCOL, PROTOCOL};
 
 const PASSWORD: &str = "a good long password";
 
@@ -279,14 +279,27 @@ fn nobody_who_has_not_logged_in_is_sent_more_than_they_sent() {
         };
         asked.push(hello.encode().unwrap());
     }
-    for d in asked {
-        let sent: usize = s
-            .handle(at("192.0.2.7:9"), &d, now)
-            .iter()
-            .map(|o| o.msg.encode().unwrap().len())
-            .sum();
-        assert!(sent <= d.len(), "{} bytes bought {sent}: {d:02x?}", d.len());
+    // The shortest `Hello` there is that is not refused.
+    let key = *Console::new(1, "198.51.100.1:1").key.verifying_key().as_bytes();
+    let short = |identity: &str| ClientMsg::Hello {
+        protocol: OLDEST_PROTOCOL,
+        identity: identity.into(),
+        public_key: key,
+        port: None,
+        version: None,
+    };
+    asked.push(short("wiiu:1").encode().unwrap());
+    // An IPv6 address is longer, and it is in the answer.
+    for from in ["192.0.2.7:9", "[2001:db8::7]:9"] {
+        for d in &asked {
+            let sent: usize =
+                s.handle(at(from), d, now).iter().map(|o| o.msg.encode().unwrap().len()).sum();
+            assert!(sent <= d.len(), "{from}: {} bytes bought {sent}: {d:02x?}", d.len());
+        }
     }
+    // As a console of that protocol writes it.
+    let real = short("wiiu:0123456789").encode().unwrap();
+    assert_eq!(s.handle(at("[2001:db8::7]:9"), &real, now).len(), 1, "and it is answered");
 }
 
 /// A login is one key pair away, so a token must not aim replies either: the
@@ -604,6 +617,74 @@ fn one_console_cannot_ask_for_its_friends_without_end() {
     let answered = (0..1000).filter(|_| !c.say(&mut s, ask(), now).is_empty()).count();
     assert!((1..100).contains(&answered), "{answered}");
     assert!(!c.say(&mut s, ask(), now + Duration::from_secs(10)).is_empty(), "and then it may");
+}
+
+/// A join is a write with the control plane locked, and sends its host more than
+/// was asked with.
+#[test]
+fn one_console_cannot_flood_a_host_with_joins_nor_the_database_with_worlds() {
+    let (mut s, _) = server();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(10);
+    let host = Console::online(1, "198.51.100.1:5000", &mut s, now);
+    let guest = Console::online(2, "198.51.100.2:5000", &mut s, now);
+    let other = Console::online(3, "198.51.100.3:5000", &mut s, now);
+    let session = host.host(&mut s, 8, now);
+    let joined = (0..1000).filter(|_| guest.joins(&mut s, session, now)).count();
+    assert!((10..50).contains(&joined), "{joined}");
+    assert!(other.joins(&mut s, session, now), "everybody else still may");
+    assert!(guest.joins(&mut s, session, later), "and so may it, after a while");
+
+    let open = ClientMsg::HostSession {
+        token: other.token,
+        world_name: "W".into(),
+        game: "3dalpha".into(),
+        max_players: 8,
+        locked: false,
+        local_addr: None,
+    };
+    let opened = (0..1000).filter(|_| !other.say(&mut s, open.clone(), now).is_empty()).count();
+    assert!((10..50).contains(&opened), "{opened}");
+    assert!(!other.say(&mut s, open, later).is_empty());
+}
+
+/// Six characters are all that keeps a stranger out of a locked world.
+#[test]
+fn join_codes_cannot_be_guessed_at_speed_by_an_address_with_many_logins() {
+    let (mut s, _) = server();
+    let now = Instant::now();
+    let host = Console::online(1, "198.51.100.1:5000", &mut s, now);
+    let session = host.host(&mut s, 8, now);
+    let right = s.directory.get(session).unwrap().join_code.clone();
+    let join = |s: &mut Rendezvous, c: &Console, code: &str, now| {
+        let msg = ClientMsg::JoinRequest {
+            token: c.token,
+            join_code: Some(code.into()),
+            session_id: 0,
+            local_addr: None,
+        };
+        c.say(s, msg, now)
+    };
+    let mut looked_up = 0;
+    let mut guesser = None;
+    for n in 0..10 {
+        let c = Console::online(10 + n, &format!("198.51.100.2:{}", 5000 + u16::from(n)), &mut s, now);
+        for _ in 0..15 {
+            let out = join(&mut s, &c, "000000", now);
+            looked_up += usize::from(
+                matches!(&out[0].msg, ServerMsg::Error { reason } if reason.contains("no session")),
+            );
+        }
+        guesser = Some(c);
+    }
+    assert!((10..50).contains(&looked_up), "{looked_up}");
+    let guesser = guesser.unwrap();
+    let let_in = |out: &[Outgoing]| out.iter().any(|o| matches!(o.msg, ServerMsg::PunchNow { .. }));
+    assert!(!let_in(&join(&mut s, &guesser, &right, now)), "nor is a right one told apart");
+    let friend = Console::online(2, "198.51.100.3:5000", &mut s, now);
+    assert!(let_in(&join(&mut s, &friend, &right, now)), "another address is not held to it");
+    let later = now + Duration::from_secs(10);
+    assert!(let_in(&join(&mut s, &guesser, &right, later)));
 }
 
 /// A console that was sold is unlinked first, and its browser with it. Nor may

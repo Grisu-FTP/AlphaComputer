@@ -78,10 +78,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 12,
         sql: include_str!("../migrations/0012_no_email.sql"),
     },
+    Migration {
+        version: 13,
+        sql: include_str!("../migrations/0013_session_hashes.sql"),
+    },
 ];
 
 /// The version a fresh database ends up at.
-pub const SCHEMA_VERSION: i32 = 12;
+pub const SCHEMA_VERSION: i32 = 13;
 
 /// The migration that dropped the players' email addresses.
 const EMAILS_DROPPED: i32 = 12;
@@ -254,9 +258,15 @@ impl Db {
         // moments of it, which is a login that is made again.
         conn.pragma_update(None, "synchronous", "NORMAL")
             .context("relaxing fsync")?;
+        // **Off while migrating, and said out loud**, because the bundled SQLite
+        // starts with them on. A migration that rebuilds a table drops the old
+        // one, and dropping a table with these on deletes its rows first: every
+        // counter that cascades from an `identity` went with migration 5.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .context("disabling foreign keys")?;
+        migrate(&conn).context("applying the schema")?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .context("enabling foreign keys")?;
-        migrate(&conn).context("applying the schema")?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -2062,6 +2072,45 @@ CREATE TABLE IF NOT EXISTS play_stats (
         assert_eq!(account.display_name, "Grisu the Builder", "the account itself stays");
         drop(db);
         assert!(!holds_it(), "and after it stops");
+    }
+
+    /// Migration 5 rebuilds `identity`, which `play_stats` cascades from.
+    #[test]
+    fn hours_played_before_a_table_was_rebuilt_are_still_there() {
+        let handle = tempdir::Handle::new();
+        let path = handle.path();
+        let id: PlatformId =
+            format!("3ds:{:012}", friend_code_for(0x1234_5678)).parse().unwrap();
+        let conn = Connection::open(&path).unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < 5) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 4").unwrap();
+        conn.execute(
+            "INSERT INTO identity
+               (platform, platform_id, public_key, platform_name, claimed_at, last_seen)
+             VALUES ('3ds', ?1, X'00', 'Mii', 1, 1)",
+            params![id.id()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO play_stats (platform, platform_id, seconds_online)
+             VALUES ('3ds', ?1, 7200)",
+            params![id.id()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.playtime_for(&id).unwrap(), 7200);
+        assert_eq!(db.playtime_by_port_for(&id).unwrap(), [(Port::ThreeDAlpha, 7200)]);
+        db.with(|conn| {
+            let on: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+            assert!(on, "and they are enforced afterwards");
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// Opening the same file twice must not try to migrate it again.

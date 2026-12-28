@@ -6,3 +6,5 @@ alphacomputer.toml
 packaging/*.pkg.tar.zst
 packaging/src/
 packaging/pkg/
+/transfers/
+/.idea/
